@@ -40,6 +40,57 @@ bool draft_ok(cudaError_t rc, std::string& err) {
     return false;
 }
 
+template <class EmitFn>
+bool capture_and_launch_graph(cudaGraphExec_t& exec_slot, size_t min_free_bytes, const char* kind, const char* tag,
+                              int id, cudaStream_t s, EmitFn&& emit, std::string& err, bool& launched) {
+    size_t vfree = 0, vtot = 0;
+    const bool vram_ok = basalt::core::gpu_mem_info(&vfree, &vtot) == cudaSuccess &&
+                         (min_free_bytes == 0 || vfree >= min_free_bytes);
+    if (!vram_ok) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    if (!draft_ok(cudaStreamSynchronize(s), err)) return false;
+    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    kernels::pdl_count() = 0;
+    const bool emitted = emit();
+    const long pdl_n = kernels::pdl_count();
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(s, &graph);
+    if (!emitted) {
+        if (graph != nullptr) cudaGraphDestroy(graph);
+        return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    size_t nnodes = 0;
+    if (ce == cudaSuccess && graph != nullptr) {
+        (void) cudaGraphGetNodes(graph, nullptr, &nnodes);
+        const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec, graph, 0);
+        cudaGraphDestroy(graph);
+        graph = nullptr;
+        if (ie == cudaSuccess && exec != nullptr && cudaGraphUpload(exec, s) == cudaSuccess) {
+            if (!draft_ok(cudaStreamSynchronize(s), err)) {
+                cudaGraphExecDestroy(exec);
+                return false;
+            }
+            exec_slot = exec;
+            basalt::log::info("basalt dflash2", "captured %s draft graph (%s=%d, %zu nodes, %ld PDL)",
+                              kind, tag, id, nnodes, pdl_n);
+            if (cudaGraphLaunch(exec, s) == cudaSuccess) launched = true;
+        } else {
+            (void) cudaGetLastError();
+            if (exec != nullptr) cudaGraphExecDestroy(exec);
+        }
+    } else {
+        if (graph != nullptr) cudaGraphDestroy(graph);
+        (void) cudaGetLastError();
+    }
+    return true;
+}
+
 }  // namespace
 
 void Dflash2Drafter::destroy_batch_graphs() {
@@ -47,9 +98,10 @@ void Dflash2Drafter::destroy_batch_graphs() {
         if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
     graph_cache_.batches.clear();
     batch_warmed_ = false;
-    for (cudaGraphExec_t g : parts_)
-        if (g) cudaGraphExecDestroy(g);
-    parts_.clear();
+    for (SoloGraph& g : solo_graphs_)
+        if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
+    solo_graphs_.clear();
+    solo_warmed_ = false;
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
@@ -477,10 +529,54 @@ void Dflash2Drafter::post_attn(int l, cudaStream_t s) {
     kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, B, N, c_.conv_group, s, &segs);
 }
 
-// rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
-void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in) {
-    const int D1 = c_.block - 1;
+bool Dflash2Drafter::emit_solo_body(int sess, int64_t pos, bool use_pos_dev, cudaStream_t s, std::string& err) {
+    const int B = c_.block, D1 = B - 1;
     const int64_t N = n_embd_;
+    // the anchor, then 3 positions a row, in one copy (the mask rows' ids at tok_ + 1 are used once, above)
+    if (!draft_ok(cudaMemcpyAsync(tok_, h_meta_, (size_t) (1 + 3 * B) * 4, cudaMemcpyHostToDevice, s), err)) return false;
+    if (!draft_ok(cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s), err)) return false;
+    const int32_t* pos3 = tok_ + 1;
+    kernels::RopeSpec rope;
+    rope.rot = c_.head_dim;
+    rope.theta = c_.theta;
+    kernels::PdlScope pdl(true, true);
+    native_embed()->gather_dev(tok_, 1, x_, s);
+    for (int l = 0; l < c_.layers; ++l) {
+        const Layer& D = L_[(size_t) l];
+        const Ring& rg = rings_[(size_t) sess][(size_t) l];
+        pre_attn(l, s);
+        if (use_pos_dev) {
+            kernels::PrepSegs ps;
+            ps.n = 1;
+            ps.row0[0] = 0;
+            ps.row0[1] = B;
+            ps.kc[0] = rg.k;
+            ps.vc[0] = rg.v;
+            ps.cell0[0] = pos3;
+            ps.cell_host[0] = 0;
+            kernels::attn_qk_prepare_segs(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, c_.n_head, c_.n_kv, qo_, ps, s,
+                                          c_.head_dim, false, cap_);
+        } else {
+            kernels::attn_qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, B, c_.n_head, c_.n_kv, qo_, rg.k, rg.v,
+                                     pos, s, c_.head_dim, false, cap_);
+        }
+        kernels::GqaWindowSeg gs;
+        gs.k_cache = rg.k;
+        gs.v_cache = rg.v;
+        gs.pos0 = use_pos_dev ? 0 : pos;
+        gs.T = B;
+        gs.hi = use_pos_dev ? B : pos + B;
+        gs.window = c_.window;
+        gs.cap = cap_;
+        gs.causal = c_.causal;
+        { std::lock_guard<std::mutex> guard(from_mu_);
+          gs.min_pos = use_pos_dev ? 0 : std::min(from_[(size_t) sess], pos); }
+        gs.pos_dev = use_pos_dev ? pos3 : nullptr;
+        // one segment: every split of the context the plain layout gives (a batch draft's many segments take the wide one)
+        kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, nullptr, s, false,
+                                      static_cast<uint16_t*>(act_));
+        post_attn(l, s);
+    }
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
     if (topk_scr_ != nullptr) {
         kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_planes_, i8_scales_, vocab_map_.map(),
@@ -490,56 +586,11 @@ void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* dra
         head_logits(hq_, D1, s);
         kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
     }
-    {
-        const Mat* w[1] = {&sel_h_};
-        const int64_t r[1] = {c_.rank};
-        float* y[1] = {selh_};
-        gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
-    }
-    kernels::CandidateDraw draw;
-    if (draw_in != nullptr && draw_in->temperature > 0.0f) {
-        draw = *draw_in;
-        bind_draw_bank(draw, nullptr, 0, D1, c_.top_k, q_ids_, q_p_);
-    }
-    kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, solo_ids_, conf_, draw, s,
-                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_});
-}
-
-// Part k of a draft between two attention calls: the anchor's embedding and layer 0 up to its attention (k = 0), else
-// layer k - 1 past its attention and then layer k up to its attention, or the head after the last layer.
-void Dflash2Drafter::part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in) {
-    kernels::PdlScope pdl(true, true);   // each kernel may start while the one before it finishes; the first follows a graph
-    if (k == 0) native_embed()->gather_dev(tok_, 1, x_, s);   // rows 1 .. B - 1: the mask rows, copied in by draft
-    else post_attn(k - 1, s);
-    if (k < c_.layers) pre_attn(k, s);
-    else head_pick(s, draw_in);
-}
-
-// Runs part k as a graph, captured on its first use; a capture that fails turns the graphs off for good.
-void Dflash2Drafter::run_part(int k, cudaStream_t s) {
-    if (graphs_ && parts_.size() == (size_t) c_.layers + 1) {
-        cudaGraphExec_t& g = parts_[(size_t) k];
-        if (!g) {
-            cudaGraph_t graph = nullptr;
-            bool ok = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess;
-            if (ok) {
-                part(k, s);
-                ok = cudaStreamEndCapture(s, &graph) == cudaSuccess && cudaGraphInstantiateWithFlags(&g, graph, 0) == cudaSuccess;
-            }
-            if (graph) cudaGraphDestroy(graph);
-            if (!ok) {
-                (void) cudaGetLastError();
-                if (g) cudaGraphExecDestroy(g);
-                g = nullptr;
-                graphs_ = false;
-                basalt::log::warn("basalt dflash2", "the drafter's graphs failed to capture; it launches its kernels one by one");
-            }
-        }
-        if (g && cudaGraphLaunch(g, s) == cudaSuccess) return;
-        (void) cudaGetLastError();
-        graphs_ = false;
-    }
-    part(k, s);
+    const Mat* w[1] = {&sel_h_};
+    const int64_t r[1] = {c_.rank};
+    float* y[1] = {selh_};
+    gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
+    return true;
 }
 
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
@@ -555,7 +606,6 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     if (!has_rings(sess)) { err = "dflash2: a draft for a session without its rings"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const int B = c_.block, D1 = B - 1;
-    const int64_t N = n_embd_;
     scratch_in_flight_ = true;
     scratch_stream_ = s;
     h_meta_[0] = anchor;
@@ -566,46 +616,50 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         native_embed()->gather_dev(tok_ + 1, D1, mask_x_, s);
         mask_x_set_ = true;
     }
-    // the anchor, then 3 positions a row, in one copy (the mask rows' ids at tok_ + 1 are used once, above)
-    if (!draft_ok(cudaMemcpyAsync(tok_, h_meta_, (size_t) (1 + 3 * B) * 4, cudaMemcpyHostToDevice, s), err)) return false;
-    const int32_t* pos3 = tok_ + 1;
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (vocab_map_.on() && !vocab_map_.send(&anchor, 1, s, "dflash2", err)) return false;
-    if (!draft_ok(cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s), err)) return false;
-    kernels::RopeSpec rope;
-    rope.rot = c_.head_dim;
-    rope.theta = c_.theta;
-    for (int l = 0; l < c_.layers; ++l) {
-        run_part(l, s);
-        // attention, between the convolution's two halves: the session's rings and the position, so outside the graphs
-        const kernels::PdlScope pdl(true, true);
-        const Layer& D = L_[(size_t) l];
-        const Ring& rg = rings_[(size_t) sess][(size_t) l];
-        kernels::attn_qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, B, c_.n_head, c_.n_kv, qo_, rg.k, rg.v,
-                                 pos, s, c_.head_dim, false, cap_);
-        kernels::GqaWindowSeg gs;
-        gs.k_cache = rg.k;
-        gs.v_cache = rg.v;
-        gs.pos0 = pos;
-        gs.T = B;
-        gs.hi = pos + B;
-        gs.window = c_.window;
-        gs.cap = cap_;
-        gs.causal = c_.causal;
-        { std::lock_guard<std::mutex> guard(from_mu_); gs.min_pos = std::min(from_[(size_t) sess], pos); }
-        // one segment: every split of the context the plain layout gives (a batch draft's many segments take the wide one)
-        kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, nullptr, s, false,
-                                      static_cast<uint16_t*>(act_));
+    const bool pos_ok = graph_position_ok(sess, pos, B);
+    bool launched_graph = false;
+    if (graphs_ && df_batch_graph_on_ && pos_ok && topk_scr_ != nullptr) {
+        SoloGraph* sg = nullptr;
+        for (SoloGraph& g : solo_graphs_)
+            if (g.sess == sess) { sg = &g; break; }
+        if (sg == nullptr && solo_graphs_.size() < 16) {
+            solo_graphs_.push_back(SoloGraph{sess, nullptr, false});
+            sg = &solo_graphs_.back();
+        }
+        if (sg != nullptr && sg->exec != nullptr) {
+            if (cudaGraphLaunch(sg->exec, s) == cudaSuccess) {
+                launched_graph = true;
+            } else {
+                const cudaError_t le = cudaGetLastError();
+                basalt::log::warn("basalt dflash2", "solo draft graph launch failed (%s); falling back to eager",
+                                  cudaGetErrorString(le));
+                cudaGraphExecDestroy(sg->exec);
+                sg->exec = nullptr;
+            }
+        } else if (!solo_warmed_) {
+            solo_warmed_ = true;
+        } else if (sg != nullptr && !sg->tried) {
+            sg->tried = true;
+            if (!capture_and_launch_graph(
+                    sg->exec, 64ull * 1048576ull, "solo", "sess", sess, s,
+                    [&] { return emit_solo_body(sess, pos, true, s, err); }, err, launched_graph))
+                return false;
+        }
     }
-    // a sampled draft draws per request, so its head runs outside the graphs
-    if (draw_in != nullptr && draw_in->temperature > 0.0f) part(c_.layers, s, draw_in);
-    else run_part(c_.layers, s);
+    if (!launched_graph && !emit_solo_body(sess, pos, false, s, err)) return false;
+    kernels::CandidateDraw draw;
+    if (draw_in != nullptr && draw_in->temperature > 0.0f) {
+        draw = *draw_in;
+        bind_draw_bank(draw, nullptr, 0, D1, c_.top_k, q_ids_, q_p_);
+    }
+    kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, solo_ids_, conf_, draw, s,
+                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_});
     if (!draft_ok(cudaMemcpyAsync(h_ids_, solo_ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s), err) ||
         !draft_ok(cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s), err)) return false;
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    // Only a completed solo draft warms the kernels used by the part graphs.
-    if (parts_.empty()) parts_.assign((size_t) c_.layers + 1, nullptr);
     ++rounds;
     return true;
 }
@@ -832,51 +886,12 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             batch_warmed_ = true;
         } else if (bg != nullptr && !bg->tried) {
             bg->tried = true;
-            size_t vfree = 0, vtot = 0;
             const int64_t min_mb = (int64_t) basalt::core::exp_flag("df_graph_min_mb", 450);
-            const bool vram_ok = basalt::core::gpu_mem_info(&vfree, &vtot) == cudaSuccess &&
-                                 (min_mb <= 0 || vfree >= (size_t) min_mb * 1048576ull);
-            if (!vram_ok) {
-                (void) cudaGetLastError();
-            } else if (!draft_ok(cudaStreamSynchronize(s), err)) {
+            const size_t min_b = min_mb > 0 ? (size_t) min_mb * 1048576ull : 0;
+            if (!capture_and_launch_graph(
+                    bg->exec, min_b, "batch", "count", count, s,
+                    [&] { return emit_draft_pass(sess, pos, count, out0, true, s, err); }, err, launched_graph))
                 return false;
-            } else if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                kernels::pdl_count() = 0;
-                const bool emitted = emit_draft_pass(sess, pos, count, out0, true, s, err);
-                const long pdl_n = kernels::pdl_count();
-                cudaGraph_t graph = nullptr;
-                const cudaError_t ce = cudaStreamEndCapture(s, &graph);
-                if (!emitted) {
-                    if (graph != nullptr) cudaGraphDestroy(graph);
-                    return false;
-                }
-                cudaGraphExec_t exec = nullptr;
-                size_t nnodes = 0;
-                if (ce == cudaSuccess && graph != nullptr) {
-                    (void) cudaGraphGetNodes(graph, nullptr, &nnodes);
-                    const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec, graph, 0);
-                    cudaGraphDestroy(graph);
-                    graph = nullptr;
-                    if (ie == cudaSuccess && exec != nullptr && cudaGraphUpload(exec, s) == cudaSuccess) {
-                        if (!draft_ok(cudaStreamSynchronize(s), err)) {
-                            cudaGraphExecDestroy(exec);
-                            return false;
-                        }
-                        bg->exec = exec;
-                        basalt::log::info("basalt dflash2", "captured batch draft graph (count=%d, %zu nodes, %ld PDL)",
-                                          count, nnodes, pdl_n);
-                        if (cudaGraphLaunch(exec, s) == cudaSuccess) launched_graph = true;
-                    } else {
-                        (void) cudaGetLastError();
-                        if (exec != nullptr) cudaGraphExecDestroy(exec);
-                    }
-                } else {
-                    if (graph != nullptr) cudaGraphDestroy(graph);
-                    (void) cudaGetLastError();
-                }
-            } else {
-                (void) cudaGetLastError();
-            }
         }
     }
     if (!launched_graph && !emit_draft_pass(sess, pos, count, out0, false, s, err)) return false;
