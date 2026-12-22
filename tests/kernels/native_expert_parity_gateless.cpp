@@ -955,4 +955,88 @@ int bench_down_sparse(cudaStream_t s) {
     }
     return failures;
 }
+
+int check_real_gateless(cudaStream_t s, const std::string& path) {
+    constexpr int64_t GH = 768, GF = 4096;
+    constexpr int kLayer = 0, kExpert0 = 0, kExpert1 = 1, kSeed = 19;
+    constexpr float kCap = 16.f;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GH, GF, f, err)) {
+        std::printf("real gateless: %s\n", err.c_str());
+        return 1;
+    }
+    cpu::native_fmt_gateless(f, kCap);
+    std::vector<uint8_t> blob, blob2;
+    if (!read_pack_expert(path, kLayer, kExpert0, f, blob) || !read_pack_expert(path, kLayer, kExpert1, f, blob2)) {
+        std::printf("real gateless: cannot read layer %d experts %d,%d from %s\n", kLayer, kExpert0, kExpert1, path.c_str());
+        return 1;
+    }
+    std::vector<uint8_t> blob_c = blob, blob2_c = blob2;
+    cpu::mxfp4_permute_down_colmajor(blob_c.data() + f.down_off, (int) GH, (int) GF);
+    cpu::mxfp4_permute_down_colmajor(blob2_c.data() + f.down_off, (int) GH, (int) GF);
+
+    std::mt19937 rng(kSeed);
+    std::normal_distribution<float> nd(0.f, 8.f);
+    std::vector<float> x(GH);
+    for (float& v : x) v = nd(rng);
+    std::vector<uint8_t> act(cpu::kNativeActBytes);
+    std::vector<float> ff(GF), got_c(GH);
+    cpu::native_quant_act(f, x.data(), act.data());
+    const void* ap[1] = {act.data()};
+    float* fp[1] = {ff.data()};
+    cpu::native_gu_rows(f, blob.data(), ap, 1, fp, 0, (int) GF);
+
+    constexpr int ng = (int) (GF / 32);
+    std::vector<uint8_t> hq_buf((size_t) GF + (size_t) ng * (sizeof(float) + sizeof(uint32_t)), 0);
+    int8_t* hq_codes = reinterpret_cast<int8_t*>(hq_buf.data());
+    float* hq_scales = reinterpret_cast<float*>(hq_buf.data() + GF);
+    uint32_t* hq_masks = reinterpret_cast<uint32_t*>(hq_buf.data() + GF + (size_t) ng * sizeof(float));
+    for (int base = 0; base < (int) GF; base += cpu::kActMaxWidth) {
+        const int n = std::min(cpu::kActMaxWidth, (int) GF - base);
+        cpu::ActQ aq;
+        cpu::act_quant_q8_1(ff.data() + base, n, aq);
+        for (int k = 0; k < aq.nchunks; ++k) {
+            hq_scales[base / 32 + k] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(aq.scale[k]));
+            uint32_t mask = 0;
+            for (int j = 0; j < 32; ++j) {
+                const int8_t code = aq.q[k * 32 + j];
+                hq_codes[base + k * 32 + j] = code;
+                mask |= (uint32_t) (code != 0) << j;
+            }
+            hq_masks[base / 32 + k] = mask;
+        }
+    }
+    const uint8_t* hqp[1] = {hq_buf.data()};
+    float* op[1] = {got_c.data()};
+    cpu::mxfp4_512_sparse_down_rows_q8_1(blob_c.data() + f.down_off, (int) GH, (int) GF, hqp, 1, op, 0, (int) GH);
+
+    SpExperts X(GH, GF, 2, 1, 71);
+    if (!X.ok) return 1;
+    cudaMemcpy((void*) X.cm[0], blob_c.data(), blob_c.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy((void*) X.cm[1], blob2_c.data(), blob2_c.size(), cudaMemcpyHostToDevice);
+    SpCall C(GH, GF, 2, 2, 1);
+    C.tokens(x, s);
+    C.plan(X, {1, 1}, {0, 0});
+    C.call(X.Lc, s);
+    const std::vector<float> pair = C.out();
+    C.plan(X, {1}, {0});
+    C.call(X.Lc, s);
+    const std::vector<float> one0 = C.out();
+    std::swap(X.cm[0], X.cm[1]);
+    C.plan(X, {1}, {0});
+    C.call(X.Lc, s);
+    const std::vector<float> one1 = C.out();
+
+    const bool cpu_ok = one0.size() == (size_t) GH && std::memcmp(one0.data(), got_c.data(), (size_t) GH * sizeof(float)) == 0;
+    const bool pair_ok = pair.size() == 2 * (size_t) GH && one0.size() == (size_t) GH && one1.size() == (size_t) GH &&
+                         std::memcmp(pair.data(), one0.data(), (size_t) GH * sizeof(float)) == 0 &&
+                         std::memcmp(pair.data() + GH, one1.data(), (size_t) GH * sizeof(float)) == 0;
+    const bool cuda_ok = cudaGetLastError() == cudaSuccess;
+    std::printf("real gateless layer %d expert %d cpu/gpu: rel %.3e, max abs %.3e, bitwise %s\n", kLayer, kExpert0,
+                rel(one0, got_c), maxabs(one0, got_c), cpu_ok ? "equal" : "DIFFER");
+    std::printf("real gateless grouped rows: %s (max abs %.3e)\n", pair_ok ? "bitwise equal" : "DIFFER",
+                pair_ok ? 0.0 : std::max(maxabs(pair, one0), maxabs(std::vector<float>(pair.begin() + GH, pair.end()), one1)));
+    return (cpu_ok ? 0 : 1) + (pair_ok ? 0 : 1) + (cuda_ok ? 0 : 1);
+}
 }  // namespace native_expert_parity_test

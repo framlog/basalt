@@ -95,5 +95,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1) (NVFP4: times s_down).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
+/// MXFP8 rows consuming already-prepped activations (ggml_mxfp8_q8_0_prep), avoiding redundant prep per worker slice.
+void mx8_gu_rows_prepped(const NativeFmt& f, const uint8_t* blob, const float* const* prep, int nt, float* const* ff,
+                         int r0, int r1);
+void mx8_down_rows_prepped(const NativeFmt& f, const uint8_t* blob, const float* const* prep, int nt, float* const* out,
+                           int r0, int r1);
 
 }  // namespace basalt::kernels::cpu

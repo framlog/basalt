@@ -622,6 +622,94 @@ int check_sparse_down(int H, int FF) {
                     wide ? "AVX512" : "AVX2", H, FF, sp_abs, sp_rel, q8_abs, q8_rel, diff_abs, diff_rel, batch_bits,
                     bad_sp ? "FAIL" : "ok");
     }
+    // Q8_1 sparse_down: signed int8 (-128..127), dense 32-active-col int16 stress block, nt=1..6, and unaligned slices.
+    if (cpu::cpu_avx512_ok()) {
+        const int ng = FF / 32;
+        const size_t qbuf_bytes = (size_t) FF + (size_t) ng * sizeof(float) + (size_t) ng * sizeof(uint32_t);
+        std::vector<std::vector<uint8_t>> qbufs(T, std::vector<uint8_t>(qbuf_bytes, 0));
+        const uint8_t* hqp[T];
+        std::uniform_real_distribution<float> ud(0.f, 1.f);
+        std::uniform_int_distribution<int> qi(-128, 127);
+        std::uniform_real_distribution<float> qs(0.01f, 0.25f);
+        for (int t = 0; t < T; ++t) {
+            int8_t* qd = reinterpret_cast<int8_t*>(qbufs[t].data());
+            float* sd = reinterpret_cast<float*>(qbufs[t].data() + FF);
+            uint32_t* md = reinterpret_cast<uint32_t*>(qbufs[t].data() + FF + (size_t) ng * sizeof(float));
+            for (int cg = 0; cg < ng; ++cg) {
+                sd[cg] = qs(rng);
+                uint32_t mask = 0;
+                const bool dense_stress = (cg == 0 || cg == ng - 1);
+                for (int j = 0; j < 32; ++j) {
+                    int v = 0;
+                    if (dense_stress) v = (j & 1) ? -128 : 127;
+                    else if (ud(rng) < 0.25f) v = qi(rng);
+                    qd[cg * 32 + j] = (int8_t) v;
+                    mask |= (uint32_t) (v != 0) << j;
+                }
+                md[cg] = mask;
+            }
+            hqp[t] = qbufs[t].data();
+        }
+        // Scalar 8-warp reference in exact order.
+        std::vector<std::vector<float>> qref(T, std::vector<float>(H, 0.f));
+        constexpr int8_t vals[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const size_t gbytes = (size_t) H * 17, col_stride = (size_t) H / 2;
+        auto dsc = [](uint8_t e) {
+            const uint32_t bits = e < 2 ? (uint32_t) 0x00200000 << e : (uint32_t) (e - 1) << 23;
+            float f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        };
+        for (int t = 0; t < T; ++t) {
+            const int8_t* qd = reinterpret_cast<const int8_t*>(hqp[t]);
+            const float* sd = reinterpret_cast<const float*>(hqp[t] + FF);
+            const uint32_t* md = reinterpret_cast<const uint32_t*>(hqp[t] + FF + (size_t) ng * sizeof(float));
+            for (int r = 0; r < H; ++r) {
+                float sum[8] = {};
+                for (int w = 0; w < 8; ++w) {
+                    const int cg0 = w * ng / 8, cg1 = (w + 1) * ng / 8;
+                    for (int cg = cg0; cg < cg1; ++cg) {
+                        uint32_t pending = md[cg];
+                        if (!pending) continue;
+                        const uint8_t* gp = w_perm.data() + (size_t) cg * gbytes;
+                        const uint8_t* cp = gp + H;
+                        int isum = 0;
+                        while (pending) {
+                            const int j = std::countr_zero(pending);
+                            pending &= pending - 1;
+                            const uint8_t pk = cp[(size_t) j * col_stride + (size_t) (r >> 6) * 32 + (r & 31)];
+                            const int code = (r & 32) ? (pk >> 4) : (pk & 15);
+                            isum += vals[code] * (int) qd[cg * 32 + j];
+                        }
+                        sum[w] = std::fma(dsc(gp[r]) * sd[cg], (float) isum, sum[w]);
+                    }
+                }
+                float tot = 0.f;
+                for (float v : sum) tot += v;
+                qref[t][r] = tot;
+            }
+        }
+        int q8_bad = 0;
+        std::vector<std::vector<float>> qgot(T, std::vector<float>(H, -99.f));
+        float* qop[T];
+        for (int t = 0; t < T; ++t) qop[t] = qgot[t].data();
+        for (int nt : {1, 2, 3, 4, 5, 6}) {
+            for (auto& v : qgot) std::fill(v.begin(), v.end(), -99.f);
+            cpu::mxfp4_512_sparse_down_rows_q8_1(w_perm.data(), H, FF, hqp, nt, qop, 0, H);
+            for (int t = 0; t < nt; ++t)
+                if (std::memcmp(qgot[t].data(), qref[t].data(), (size_t) H * sizeof(float)) != 0) ++q8_bad;
+        }
+        // Unaligned slices must also match full range bit for bit.
+        for (auto& v : qgot) std::fill(v.begin(), v.end(), -99.f);
+        const int cuts[] = {0, 13, 128, H - 7, H};
+        for (int i = 0; i < 4; ++i)
+            cpu::mxfp4_512_sparse_down_rows_q8_1(w_perm.data(), H, FF, hqp, 4, qop, cuts[i], cuts[i + 1]);
+        for (int t = 0; t < 4; ++t)
+            if (std::memcmp(qgot[t].data(), qref[t].data(), (size_t) H * sizeof(float)) != 0) ++q8_bad;
+        std::printf("  AVX512    sparse_down_q8_1 (%dx%d): signed/dense/nt1..6/slices bit_diff=%d %s\n",
+                    H, FF, q8_bad, q8_bad ? "FAIL" : "ok");
+        bad_sp += q8_bad;
+    }
     return bad_sp;
 }
 
@@ -643,10 +731,14 @@ void bench_sparse_down(int H, int FF, int threads) {
     const auto sparse = wide ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows;
     const auto dense = wide ? cpu::mxfp4_512_down_rows : cpu::mxfp4_256_down_rows;
     const auto* q = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    const int ng = FF / 32;
+    const size_t q81_bytes = (size_t) FF + (size_t) ng * sizeof(float) + (size_t) ng * sizeof(uint32_t);
+    std::vector<std::vector<uint8_t>> h_q81(T, std::vector<uint8_t>(q81_bytes, 0));
     std::normal_distribution<float> nd(0.f, 0.25f);
     std::uniform_real_distribution<float> ud(0.f, 1.f);
     const void* hp[T];
     const float* fp[T];
+    const uint8_t* qp[T];
     auto one = [&](const char* label, int mode, int nt, int nthr) {
         const int rows = H;
         // Count each requested scale and packed column once, independent of cache-line overlap and pass count.
@@ -680,8 +772,10 @@ void bench_sparse_down(int H, int FF, int threads) {
                     for (int e = 0; e < n_exp; ++e) {
                         if (mode == 0) {
                             dense(dn_arena.data() + (size_t) e * dn_bytes, dn_row, FF, hp, nt, op, r0, r1);
-                        } else {
+                        } else if (mode == 1) {
                             sparse(dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1);
+                        } else {
+                            cpu::mxfp4_512_sparse_down_rows_q8_1(dn_perm.data() + (size_t) e * dn_bytes, H, FF, qp, nt, op, r0, r1);
                         }
                     }
                 secs[tid] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -705,6 +799,26 @@ void bench_sparse_down(int H, int FF, int threads) {
                 h_f[t][c] = active ? std::abs(nd(rng)) : 0.f;
             }
             q->from_float(h_f[t].data(), h_q8[t].data(), FF);
+            if (wide) {
+                const uint8_t* b = h_q8[t].data();
+                int8_t* qd = reinterpret_cast<int8_t*>(h_q81[t].data());
+                float* sd = reinterpret_cast<float*>(h_q81[t].data() + FF);
+                uint32_t* md = reinterpret_cast<uint32_t*>(h_q81[t].data() + FF + (size_t) ng * sizeof(float));
+                for (int cg = 0; cg < ng; ++cg) {
+                    const uint8_t* blk = b + (size_t) cg * 34;
+                    uint16_t d16;
+                    std::memcpy(&d16, blk, 2);
+                    sd[cg] = ggml_fp16_to_fp32(d16);
+                    uint32_t mask = 0;
+                    for (int j = 0; j < 32; ++j) {
+                        const int8_t code = (int8_t) blk[2 + j];
+                        qd[cg * 32 + j] = code;
+                        mask |= (uint32_t) (code != 0) << j;
+                    }
+                    md[cg] = mask;
+                }
+                qp[t] = h_q81[t].data();
+            }
             hp[t] = h_q8[t].data();
             fp[t] = h_f[t].data();
         }
@@ -712,6 +826,7 @@ void bench_sparse_down(int H, int FF, int threads) {
         for (int nt : {1, 2, 3, 4, 5, 6}) {
             one("down dense q8", 0, nt, nthr);
             one("down sparse f32", 1, nt, nthr);
+            if (wide) one("down sparse q81", 2, nt, nthr);
         }
     }
 }

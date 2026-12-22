@@ -1997,6 +1997,7 @@ void ggml_vec_dot_mxfp8_q8_0_scalar(int n, float * GGML_RESTRICT s, const void *
 #define MXFP8_MAX_ROWS 4
 
 #if defined(__AVX512BW__) && defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512VBMI__)
+#define MXFP8_AVX512_STREAM 1
 
 // words holding a code in the high byte: shifted right by one with the sign repeated, the code's seven low bits land
 // in bits 7 to 13 and its sign in bit 15; clearing bit 14 (the sign's copy) leaves the pattern above
@@ -2006,11 +2007,37 @@ static inline __m512i mxfp8_fp16_bits(__m512i w) {
 
 // two steps of 16 weights each (a step is 16 bytes = 4 sub-blocks x 4 elements) from a block's 128 codes: one byte
 // permute puts step 2s and 2s + 1 in 32 words (the code in the high byte), the shift makes them fp16 bits
-static inline void mxfp8_decode2(__m512i c0, __m512i c1, const uint8_t * idx, __m512 * w) {
-    const __m512i k = _mm512_maskz_permutex2var_epi8((__mmask64) 0xAAAAAAAAAAAAAAAAull, c0, _mm512_loadu_si512((const void *) idx), c1);
+static inline void mxfp8_decode2_idx(__m512i c0, __m512i c1, __m512i idx, __m512 * w0, __m512 * w1) {
+    const __m512i k = _mm512_maskz_permutex2var_epi8((__mmask64) 0xAAAAAAAAAAAAAAAAull, c0, idx, c1);
     const __m512i h = mxfp8_fp16_bits(k);
-    w[0] = _mm512_cvtph_ps(_mm512_castsi512_si256(h));
-    w[1] = _mm512_cvtph_ps(_mm512_extracti64x4_epi64(h, 1));
+    *w0 = _mm512_cvtph_ps(_mm512_castsi512_si256(h));
+    *w1 = _mm512_cvtph_ps(_mm512_extracti64x4_epi64(h, 1));
+}
+
+// Vectorized UE8M0 x4 -> FP32, bit-identical to k_mxfp8_ue8m0[u]: 0 -> 2^-127 (0x00400000), 1..254 -> 2^(u-127), 255 -> 0.
+static inline __m128 mxfp8_ue8m0_x4(const uint8_t d[4]) {
+    uint32_t u4;
+    memcpy(&u4, d, 4);
+    const __m128i e = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) u4));
+    const __m128i norm = _mm_slli_epi32(e, 23);
+    const __mmask8 m0 = _mm_cmpeq_epi32_mask(e, _mm_setzero_si128());
+    const __mmask8 m255 = _mm_cmpeq_epi32_mask(e, _mm_set1_epi32(255));
+    __m128i res = _mm_mask_mov_epi32(norm, m0, _mm_set1_epi32(0x00400000));
+    res = _mm_maskz_mov_epi32((__mmask8) ~m255, res);
+    return _mm_castsi128_ps(res);
+}
+
+static inline void mxfp8_load_clean_512(const block_mxfp8 * x, __m512i k80, __m512i kFF, __m512i * c0, __m512i * c1) {
+    __m512i v0 = _mm512_loadu_si512((const void *) x->qs);
+    __m512i v1 = _mm512_loadu_si512((const void *) (x->qs + 64));
+    const __mmask64 nan0 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(v0, k80), kFF);
+    const __mmask64 nan1 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(v1, k80), kFF);
+    if (__builtin_expect((nan0 | nan1) != 0, 0)) {   // E4M3's NaN code: the table's 0, sign kept
+        v0 = _mm512_mask_mov_epi8(v0, nan0, _mm512_and_si512(v0, k80));
+        v1 = _mm512_mask_mov_epi8(v1, nan1, _mm512_and_si512(v1, k80));
+    }
+    *c0 = v0;
+    *c1 = v1;
 }
 
 // byte (sub-block sb, step t, element i) is at sb * 32 + 4 * t + i of a block's codes; the word w of the permute for
@@ -2057,58 +2084,93 @@ static inline float mxfp8_block_sum(__m512 acc, const float * q, __m128 ue, floa
     return s;
 }
 
-// `nt` tokens' sums over `nb` blocks of `nr` weight rows (at most MXFP8_MAX_ROWS), added to sumf[r][t].  A token's
-// lane sums are one chain of eight dependent multiply-adds per row and block; with a full set of rows the rows'
-// chains are interleaved step by step, so they fill each other's latency (each chain's operations and order are
-// those of the single row's).
-static inline void mxfp8_blocks(const block_mxfp8 * const * xr, int nr, int nb, const float * const * p, int nt, float (*sumf)[MXFP8_MAX_TOK]) {
-    const __m512i k80 = _mm512_set1_epi8((char) 0x80);
-    for (int ib = 0; ib < nb; ++ib) {
-        __m512 w[MXFP8_MAX_ROWS][8];
-        __m128 ue[MXFP8_MAX_ROWS];
-        for (int r = 0; r < nr; ++r) {
-            const block_mxfp8 * x = xr[r] + ib;
-            __m512i c0 = _mm512_loadu_si512((const void *) x->qs);
-            __m512i c1 = _mm512_loadu_si512((const void *) (x->qs + 64));
-            const __mmask64 nan0 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(c0, k80), _mm512_set1_epi8((char) 0xFF));
-            const __mmask64 nan1 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(c1, k80), _mm512_set1_epi8((char) 0xFF));
-            if ((nan0 | nan1) != 0) {   // E4M3's NaN code: the table's 0, sign kept
-                c0 = _mm512_mask_mov_epi8(c0, nan0, _mm512_and_si512(c0, k80));
-                c1 = _mm512_mask_mov_epi8(c1, nan1, _mm512_and_si512(c1, k80));
-            }
-            for (int s = 0; s < 4; ++s) mxfp8_decode2(c0, c1, k_mxfp8_steps[s], w[r] + 2 * s);
-            ue[r] = _mm_setr_ps(mxfp8_ue8m0_to_fp32(x->d[0]), mxfp8_ue8m0_to_fp32(x->d[1]),
-                                mxfp8_ue8m0_to_fp32(x->d[2]), mxfp8_ue8m0_to_fp32(x->d[3]));
-        }
-        for (int t = 0; t < nt; ++t) {
-            const float * q = p[t] + (size_t) ib * MXFP8_PREP_BLOCK;
-            if (nr == MXFP8_MAX_ROWS) {
-                __m512 q0 = _mm512_loadu_ps(q);
-                __m512 a0 = _mm512_fmadd_ps(w[0][0], q0, _mm512_setzero_ps());
-                __m512 a1 = _mm512_fmadd_ps(w[1][0], q0, _mm512_setzero_ps());
-                __m512 a2 = _mm512_fmadd_ps(w[2][0], q0, _mm512_setzero_ps());
-                __m512 a3 = _mm512_fmadd_ps(w[3][0], q0, _mm512_setzero_ps());
-                for (int k = 1; k < 8; ++k) {
-                    const __m512 qk = _mm512_loadu_ps(q + 16 * k);
-                    a0 = _mm512_fmadd_ps(w[0][k], qk, a0);
-                    a1 = _mm512_fmadd_ps(w[1][k], qk, a1);
-                    a2 = _mm512_fmadd_ps(w[2][k], qk, a2);
-                    a3 = _mm512_fmadd_ps(w[3][k], qk, a3);
-                }
-                sumf[0][t] = mxfp8_block_sum(a0, q, ue[0], sumf[0][t]);
-                sumf[1][t] = mxfp8_block_sum(a1, q, ue[1], sumf[1][t]);
-                sumf[2][t] = mxfp8_block_sum(a2, q, ue[2], sumf[2][t]);
-                sumf[3][t] = mxfp8_block_sum(a3, q, ue[3], sumf[3][t]);
-                continue;
-            }
-            for (int r = 0; r < nr; ++r) {
-                __m512 acc = _mm512_fmadd_ps(w[r][0], _mm512_loadu_ps(q), _mm512_setzero_ps());
-                for (int k = 1; k < 8; ++k) acc = _mm512_fmadd_ps(w[r][k], _mm512_loadu_ps(q + 16 * k), acc);
-                sumf[r][t] = mxfp8_block_sum(acc, q, ue[r], sumf[r][t]);
-            }
-        }
-    }
+// Streaming AVX-512 kernels: decode one pair of steps (s = 0..3) at a time instead of materializing w[4][8] (32 ZMMs),
+// eliminating stack spills while keeping exact per-block FMA and sub-block reduction order.
+#define DEFINE_MXFP8_512_NT1(NR) \
+static void mxfp8_avx512_nt1_nr##NR(const block_mxfp8 * const * xr, int nb, const float * p, float * sumf) { \
+    const __m512i k80 = _mm512_set1_epi8((char) 0x80); \
+    const __m512i kFF = _mm512_set1_epi8((char) 0xFF); \
+    for (int ib = 0; ib < nb; ++ib) { \
+        __m512i c0[NR], c1[NR]; \
+        __m128 ue[NR]; \
+        __m512 a[NR]; \
+        for (int r = 0; r < (NR); ++r) { \
+            const block_mxfp8 * x = xr[r] + ib; \
+            _mm_prefetch((const char *) x + 512, _MM_HINT_T0); \
+            mxfp8_load_clean_512(x, k80, kFF, &c0[r], &c1[r]); \
+            ue[r] = mxfp8_ue8m0_x4(x->d); \
+            a[r] = _mm512_setzero_ps(); \
+        } \
+        const float * q = p + (size_t) ib * MXFP8_PREP_BLOCK; \
+        for (int s = 0; s < 4; ++s) { \
+            const __m512i idx = _mm512_loadu_si512((const void *) k_mxfp8_steps[s]); \
+            const __m512 q0 = _mm512_loadu_ps(q + 32 * s); \
+            const __m512 q1 = _mm512_loadu_ps(q + 32 * s + 16); \
+            for (int r = 0; r < (NR); ++r) { \
+                __m512 w0, w1; \
+                mxfp8_decode2_idx(c0[r], c1[r], idx, &w0, &w1); \
+                a[r] = _mm512_fmadd_ps(w0, q0, a[r]); \
+                a[r] = _mm512_fmadd_ps(w1, q1, a[r]); \
+            } \
+        } \
+        for (int r = 0; r < (NR); ++r) sumf[r] = mxfp8_block_sum(a[r], q, ue[r], sumf[r]); \
+    } \
 }
+
+DEFINE_MXFP8_512_NT1(1)
+DEFINE_MXFP8_512_NT1(2)
+DEFINE_MXFP8_512_NT1(4)
+
+#undef DEFINE_MXFP8_512_NT1
+
+#define DEFINE_MXFP8_512_MT(NR, NT) \
+static void mxfp8_avx512_nr##NR##_nt##NT(const block_mxfp8 * const * xr, int nb, const float * const * p, float (*sumf)[MXFP8_MAX_TOK]) { \
+    const __m512i k80 = _mm512_set1_epi8((char) 0x80); \
+    const __m512i kFF = _mm512_set1_epi8((char) 0xFF); \
+    for (int ib = 0; ib < nb; ++ib) { \
+        const size_t qoff = (size_t) ib * MXFP8_PREP_BLOCK; \
+        __m512i c0[NR], c1[NR]; \
+        __m128 ue[NR]; \
+        __m512 a[NR][NT]; \
+        for (int r = 0; r < (NR); ++r) { \
+            const block_mxfp8 * x = xr[r] + ib; \
+            _mm_prefetch((const char *) x + 512, _MM_HINT_T0); \
+            mxfp8_load_clean_512(x, k80, kFF, &c0[r], &c1[r]); \
+            ue[r] = mxfp8_ue8m0_x4(x->d); \
+            for (int t = 0; t < (NT); ++t) a[r][t] = _mm512_setzero_ps(); \
+        } \
+        for (int s = 0; s < 4; ++s) { \
+            const __m512i idx = _mm512_loadu_si512((const void *) k_mxfp8_steps[s]); \
+            for (int r = 0; r < (NR); ++r) { \
+                __m512 w0, w1; \
+                mxfp8_decode2_idx(c0[r], c1[r], idx, &w0, &w1); \
+                for (int t = 0; t < (NT); ++t) { \
+                    const float * q = p[t] + qoff + 32 * s; \
+                    a[r][t] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(q), a[r][t]); \
+                    a[r][t] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(q + 16), a[r][t]); \
+                } \
+            } \
+        } \
+        for (int r = 0; r < (NR); ++r) \
+            for (int t = 0; t < (NT); ++t) \
+                sumf[r][t] = mxfp8_block_sum(a[r][t], p[t] + qoff, ue[r], sumf[r][t]); \
+    } \
+}
+
+#define DEFINE_MXFP8_512_MT_PAIR(NT) \
+    DEFINE_MXFP8_512_MT(1, NT) \
+    DEFINE_MXFP8_512_MT(2, NT)
+
+DEFINE_MXFP8_512_MT_PAIR(2)
+DEFINE_MXFP8_512_MT_PAIR(3)
+DEFINE_MXFP8_512_MT_PAIR(4)
+DEFINE_MXFP8_512_MT_PAIR(5)
+DEFINE_MXFP8_512_MT_PAIR(6)
+DEFINE_MXFP8_512_MT_PAIR(7)
+DEFINE_MXFP8_512_MT_PAIR(8)
+
+#undef DEFINE_MXFP8_512_MT_PAIR
+#undef DEFINE_MXFP8_512_MT
 
 #else
 
@@ -2375,7 +2437,73 @@ void ggml_mxfp8_q8_0_rows(int n, const void * GGML_RESTRICT vw, size_t stride, c
 void ggml_mxfp8_q8_0_rows(int n, const void * GGML_RESTRICT vw, size_t stride, const float * const * prep, int nt, float * const * out, int r0, int r1) {
     assert(n % QK_MXFP8 == 0 && nt <= MXFP8_MAX_TOK);
     if (nt <= 0 || r0 >= r1) return;
-#ifdef MXFP8_ROWS_ONE
+#ifdef MXFP8_AVX512_STREAM
+    const int nb = n / QK_MXFP8;
+    if (nt == 1) {
+        int r = r0;
+        for (; r + 4 <= r1; r += 4) {
+            const block_mxfp8 * xr[4] = {
+                (const block_mxfp8 *) ((const uint8_t *) vw + (size_t) (r + 0) * stride),
+                (const block_mxfp8 *) ((const uint8_t *) vw + (size_t) (r + 1) * stride),
+                (const block_mxfp8 *) ((const uint8_t *) vw + (size_t) (r + 2) * stride),
+                (const block_mxfp8 *) ((const uint8_t *) vw + (size_t) (r + 3) * stride),
+            };
+            float sumf[4] = {0};
+            mxfp8_avx512_nt1_nr4(xr, nb, prep[0], sumf);
+            for (int k = 0; k < 4; ++k) out[0][r + k] = sumf[k];
+        }
+        for (; r + 2 <= r1; r += 2) {
+            const block_mxfp8 * xr[2] = {
+                (const block_mxfp8 *) ((const uint8_t *) vw + (size_t) (r + 0) * stride),
+                (const block_mxfp8 *) ((const uint8_t *) vw + (size_t) (r + 1) * stride),
+            };
+            float sumf[2] = {0};
+            mxfp8_avx512_nt1_nr2(xr, nb, prep[0], sumf);
+            out[0][r + 0] = sumf[0];
+            out[0][r + 1] = sumf[1];
+        }
+        if (r < r1) {
+            const block_mxfp8 * xr[1] = {(const block_mxfp8 *) ((const uint8_t *) vw + (size_t) r * stride)};
+            float sumf[1] = {0};
+            mxfp8_avx512_nt1_nr1(xr, nb, prep[0], sumf);
+            out[0][r] = sumf[0];
+        }
+        return;
+    }
+    int r = r0;
+    for (; r + 2 <= r1; r += 2) {
+        const block_mxfp8 * xr[2] = {
+            (const block_mxfp8 *) ((const uint8_t *) vw + (size_t) (r + 0) * stride),
+            (const block_mxfp8 *) ((const uint8_t *) vw + (size_t) (r + 1) * stride),
+        };
+        float sumf[2][MXFP8_MAX_TOK] = {{0}};
+        switch (nt) {
+            case 2: mxfp8_avx512_nr2_nt2(xr, nb, prep, sumf); break;
+            case 3: mxfp8_avx512_nr2_nt3(xr, nb, prep, sumf); break;
+            case 4: mxfp8_avx512_nr2_nt4(xr, nb, prep, sumf); break;
+            case 5: mxfp8_avx512_nr2_nt5(xr, nb, prep, sumf); break;
+            case 6: mxfp8_avx512_nr2_nt6(xr, nb, prep, sumf); break;
+            case 7: mxfp8_avx512_nr2_nt7(xr, nb, prep, sumf); break;
+            case 8: mxfp8_avx512_nr2_nt8(xr, nb, prep, sumf); break;
+        }
+        for (int k = 0; k < 2; ++k)
+            for (int t = 0; t < nt; ++t) out[t][r + k] = sumf[k][t];
+    }
+    if (r < r1) {
+        const block_mxfp8 * xr[1] = {(const block_mxfp8 *) ((const uint8_t *) vw + (size_t) r * stride)};
+        float sumf[1][MXFP8_MAX_TOK] = {{0}};
+        switch (nt) {
+            case 2: mxfp8_avx512_nr1_nt2(xr, nb, prep, sumf); break;
+            case 3: mxfp8_avx512_nr1_nt3(xr, nb, prep, sumf); break;
+            case 4: mxfp8_avx512_nr1_nt4(xr, nb, prep, sumf); break;
+            case 5: mxfp8_avx512_nr1_nt5(xr, nb, prep, sumf); break;
+            case 6: mxfp8_avx512_nr1_nt6(xr, nb, prep, sumf); break;
+            case 7: mxfp8_avx512_nr1_nt7(xr, nb, prep, sumf); break;
+            case 8: mxfp8_avx512_nr1_nt8(xr, nb, prep, sumf); break;
+        }
+        for (int t = 0; t < nt; ++t) out[t][r] = sumf[0][t];
+    }
+#elif defined(MXFP8_ROWS_ONE)
     const int nb = n / QK_MXFP8;
     if (nt == 1) {   // one token: rows two at a time through the side-by-side chains
         for (int r = r0; r < r1; r += MXFP8_ROWS_ONE) {
@@ -2432,7 +2560,16 @@ static void ggml_vec_dot_mxfp8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, c
     const int nb = n / QK_MXFP8;
     enum { kChunk = 32 };      // blocks prepped at a time, a stack buffer of 18 KB
     _Alignas(64) float prep[kChunk * MXFP8_PREP_BLOCK];
-#ifdef MXFP8_ROWS_ONE
+#ifdef MXFP8_AVX512_STREAM
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ib += kChunk) {
+        const int m = nb - ib < kChunk ? nb - ib : kChunk;
+        for (int j = 0; j < m; ++j) mxfp8_prep_block(y + 4 * (ib + j), prep + (size_t) j * MXFP8_PREP_BLOCK);
+        const block_mxfp8 * xr = x + ib;
+        mxfp8_avx512_nt1_nr1(&xr, m, prep, &sumf);
+    }
+    *s = sumf;
+#elif defined(MXFP8_ROWS_ONE)
     float sumf = 0.0f;
     for (int ib = 0; ib < nb; ib += kChunk) {
         const int m = nb - ib < kChunk ? nb - ib : kChunk;

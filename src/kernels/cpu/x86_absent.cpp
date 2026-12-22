@@ -161,5 +161,6 @@ void q2_0_gguf_rows_multi_avx2(const uint8_t*, size_t, int, const ActQ* const*, 
 }
 void act_quant_q8_1(const float*, int, ActQ&) { absent("act_quant_q8_1"); }
 void act_quant_q8_1_avx2(const float*, int, ActQ&) { absent("act_quant_q8_1_avx2"); }
+void mxfp4_512_sparse_quant_q8_1(const float*, int, uint8_t*) { absent("mxfp4_512_sparse_quant_q8_1"); }
 
 }  // namespace basalt::kernels::cpu

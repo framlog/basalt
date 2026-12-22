@@ -55,6 +55,9 @@ int main(int argc, char** argv) {
         failures += check_down_colmajor(gpu());
         for (int i = 2; i < argc; ++i)
             if (std::string(argv[i]) == "--down-sparse") failures += bench_down_sparse(gpu());
+    } else if (mode == "--real-gateless") {
+        if (argc < 3) { std::fprintf(stderr, "--real-gateless MODEL.basalt\n"); return 2; }
+        failures += check_real_gateless(gpu(), argv[2]);
     } else if (mode == "--down-sparse") {
         failures += bench_down_sparse(gpu());
     } else if (mode == "--gu") {
