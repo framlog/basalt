@@ -352,49 +352,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     c.reserve = (uint64_t) reserve.mib << 20;
 
-    // plan(): the dense tensors to the card, one allocation each; the token embedding in mapped host memory
-    Dense d{read.pack, 0, {}};
-    d.add("output");
-    d.add("output_norm");
-    d.add("readout");
-    for (const Block& b : g.blocks) {
-        const std::string n = "blk." + std::to_string(b.layer) + ".";
-        if (b.kind == Kind::Mlp) {
-            d.add(n + "ffn_norm");
-            d.ports(n, "ffn");
-            d.add(n + "ffn_up");
-            d.add(n + "ffn_down");
-            continue;
-        }
-        d.add(n + "attn_norm");
-        d.ports(n, "attn");
-        if (b.kind == Kind::Gdp) {
-            for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"}) d.add(n + k);
-        } else {
-            d.sdsa(n);
-        }
-        if (b.moe >= 0) {
-            d.add(n + "ffn_norm");
-            d.ports(n, "ffn");
-            d.add(n + "moe_read");
-            d.moe(n);
-        }
-    }
+    // plan(): the dense tensors share one 256-byte-aligned slab; the token embedding lives in mapped host memory
+    std::vector<int32_t> draft_ids;
     if (mtp) {
-        for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.add(std::string("mtp.") + k);
-        d.sdsa("mtp.");
-        d.moe("mtp.");
-        std::vector<int32_t> ids;
         std::string path, note;
-        if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
-            p.why = "mistral5: " + e;
-        } else {
-            d.bytes += draft_head_bytes(g, ids.size());
-        }
+        if (const std::string e = read_draft_ids(g.n_vocab, draft_ids, path, note); !e.empty()) p.why = "mistral5: " + e;
     }
+    std::string missing;
+    const uint64_t slab_bytes = dense_slab_bytes(read.pack, mtp, draft_ids.size(), missing);
     if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
-    if (!d.missing.empty()) {
-        p.reason = "mistral5: " + d.missing + " is missing";
+    if (!missing.empty()) {
+        p.reason = "mistral5: " + missing + " is missing";
         return;
     }
     if (req.vision) {
@@ -407,7 +375,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                      : ImageEncoder::staged_bytes_ring(g);
         }
     }
-    c.weights = d.bytes + adapters.dense;
+    c.weights = core::cuda_malloc_bytes(slab_bytes) + adapters.dense;
 
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);

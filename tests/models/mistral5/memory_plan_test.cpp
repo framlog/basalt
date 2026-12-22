@@ -74,6 +74,7 @@ uint64_t cell_bytes(const Geometry&, KvFmt, bool) { return 0; }
 uint64_t scratch_bytes(const Geometry&, int, int, int64_t, bool) { return 0; }
 uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
+uint64_t dense_slab_bytes(const Pack&, bool, size_t, std::string&) { return 0; }
 std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string&) { return {}; }
 }  // namespace basalt::models::mistral5
 

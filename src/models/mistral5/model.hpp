@@ -165,6 +165,7 @@ public:
     int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
     /// The rows of a session's verification window (kSoloRows for a single slot drafting kMaxDrafts, else kRows).
     int verify_rows() const { return verify_rows_; }
+    int expert_layers() const { return (int) pack_.experts.size(); }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
     /// prompt path, the batch window's scratch and graphs. Made with the first session.
     cudaStream_t stream(int rank = 0) const { return stream_[rank]; }
@@ -219,8 +220,9 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes, int rank = 0);
+    void* slab_buf(uint64_t bytes);
     bool pack_paired_downs(int rank, std::string& err);
-    bool draft_vocab(std::string& err);
+    bool draft_vocab(const std::vector<int32_t>& ids, const std::string& path, const std::string& note, std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     // model_tp2.cpp: --gpu-mode tensor
@@ -276,6 +278,8 @@ private:
     bool mtp_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
+    uint8_t* weight_slab_ = nullptr;
+    uint64_t weight_slab_at_ = 0, weight_slab_cap_ = 0;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_[2];
@@ -361,6 +365,8 @@ std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& 
 /// The device bytes the MTP head takes beside the weights: the draft head's rows, their map and the spare rows' staging
 /// (`ids` tokens in the list, 0 for the whole head, which takes no rows of its own) and the 2-bit copy of its rows.
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);
+/// Total 256-byte-aligned device bytes for all dense model weights (including MTP draft head buffers when `mtp`).
+uint64_t dense_slab_bytes(const Pack& pack, bool mtp, size_t draft_ids, std::string& missing);
 /// The dry run (--gpu-plan's memory section): the main card's start and, in gpu-mode peer, the experts' blocks on the others.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
