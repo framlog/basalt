@@ -685,6 +685,68 @@ int main(int argc, char** argv) {
                 ++bad;
             }
         }
+        // MXFP8 hoisted prep + split_by_groups through run_split_multi_native must match serial native_gu_rows/native_down_rows bit for bit.
+        {
+            cpu::NativeFmt mf;
+            if (cpu::native_fmt(GGML_TYPE_MXFP8, GGML_TYPE_MXFP8, 2048, 512, mf, ferr, 0.f)) {
+                constexpr int kMExp = 6;
+                std::mt19937 mrng(4600);
+                std::normal_distribution<float> mnd(0.f, 1.f);
+                std::vector<std::vector<uint8_t>> mblobs(kMExp, std::vector<uint8_t>(mf.bytes));
+                for (int e = 0; e < kMExp; ++e) {
+                    for (size_t i = 0; i < mf.bytes; ++i) mblobs[(size_t) e][i] = (uint8_t) mrng();
+                    // Keep UE8M0 scales modest (118..132) so sums stay finite and test exact bits.
+                    for (size_t i = 0; i < mf.bytes; i += 132)
+                        for (int k = 0; k < 4; ++k)
+                            if (i + k < mf.bytes) mblobs[(size_t) e][i + k] = (uint8_t) (118 + (mrng() % 15));
+                }
+                std::vector<std::vector<uint8_t>> mnact(MAXT, std::vector<uint8_t>(mf.act_bytes));
+                std::vector<float> mx(2048);
+                for (int t = 0; t < MAXT; ++t) {
+                    for (float& v : mx) v = mnd(mrng);
+                    cpu::native_quant_act(mf, mx.data(), mnact[(size_t) t].data());
+                }
+                std::vector<cpu::ExpertJobMulti> mjobs(kMExp);
+                std::vector<std::vector<float>> mwant(kMExp * MAXT, std::vector<float>(2048));
+                std::vector<std::vector<float>> mgot(kMExp * MAXT, std::vector<float>(2048));
+                for (int e = 0; e < kMExp; ++e) {
+                    const int nt = 1 + (e % MAXT);
+                    mjobs[(size_t) e].blob = mblobs[(size_t) e].data();
+                    mjobs[(size_t) e].nt = nt;
+                    alignas(64) float ff[MAXT][512];
+                    float* ffp[MAXT];
+                    const void* actp[MAXT];
+                    uint8_t hq[MAXT][cpu::kNativeHBytes];
+                    const void* hqp[MAXT];
+                    float* outp[MAXT];
+                    for (int t = 0; t < nt; ++t) {
+                        const int tok = (e + t) % MAXT;
+                        mjobs[(size_t) e].nact[t] = mnact[(size_t) tok].data();
+                        mjobs[(size_t) e].out[t] = mgot[(size_t) e * MAXT + (size_t) t].data();
+                        ffp[t] = ff[t];
+                        actp[t] = mnact[(size_t) tok].data();
+                        hqp[t] = hq[t];
+                        outp[t] = mwant[(size_t) e * MAXT + (size_t) t].data();
+                    }
+                    cpu::native_gu_rows(mf, mblobs[(size_t) e].data(), actp, nt, ffp, 0, 512);
+                    for (int t = 0; t < nt; ++t) cpu::native_quant_h(mf, ff[t], hq[t]);
+                    cpu::native_down_rows(mf, mblobs[(size_t) e].data(), hqp, nt, outp, 0, 2048);
+                }
+                cpu::ExpertPool gpool(std::max(2, W));
+                (void) gpool.split_by_groups(basalt::platform::cpu_l3_groups(true));
+                gpool.run_split_multi_native(mf, mjobs.data(), kMExp);
+                bool mx_ok = true;
+                for (int e = 0; e < kMExp && mx_ok; ++e)
+                    for (int t = 0; t < mjobs[(size_t) e].nt; ++t)
+                        if (std::memcmp(mwant[(size_t) e * MAXT + (size_t) t].data(),
+                                        mgot[(size_t) e * MAXT + (size_t) t].data(), 2048 * sizeof(float)) != 0) {
+                            std::printf("FAIL: MXFP8 hoisted/grouped pool mismatch at expert %d token %d\n", e, t);
+                            mx_ok = false;
+                            break;
+                        }
+                if (!mx_ok) ++bad;
+            }
+        }
     }
 
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory

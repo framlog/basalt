@@ -313,6 +313,19 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     return SetThreadGroupAffinity(th.native_handle(), &affinity, nullptr) != 0;
 }
 
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus) {
+    if (cpus.empty() || cpus.front() < 0) return false;
+    const int group = cpus.front() / 64;
+    if (group >= GetActiveProcessorGroupCount()) return false;
+    GROUP_AFFINITY affinity{};
+    affinity.Group = static_cast<WORD>(group);
+    for (int cpu : cpus) {
+        if (cpu < 0 || cpu / 64 != group) return false;
+        affinity.Mask |= KAFFINITY(1) << (cpu % 64);
+    }
+    return SetThreadGroupAffinity(GetCurrentThread(), &affinity, nullptr) != 0;
+}
+
 bool lower_thread_priority() {
     return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) != 0;
 }
@@ -573,6 +586,14 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     CPU_ZERO(&set);
     for (int c : cpus) CPU_SET(c, &set);
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
+}
+
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus) {
+    if (cpus.empty()) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cpus) CPU_SET(c, &set);
+    return pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0;
 }
 
 bool lower_thread_priority() {

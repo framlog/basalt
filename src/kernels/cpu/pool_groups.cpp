@@ -18,14 +18,36 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
         for (int c : groups[(size_t) g]) cg[(size_t) c] = g;
     idle_stop();
     wait_parked("before pinning the workers to their groups");
+    const bool host_pinned = basalt::platform::pin_current_thread_to_cpus(groups[0]);
+    std::vector<int> quota((size_t) G, 1);
+    std::vector<int> allowed = topo_.worker_cores;
+    if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
+    for (int g = 0; g < G; ++g) {
+        int phys = 0;
+        for (int c : allowed)
+            if (c >= 0 && (size_t) c < cg.size() && cg[(size_t) c] == g) ++phys;
+        if (phys <= 0) phys = (int) groups[(size_t) g].size();
+        quota[(size_t) g] = (std::max)(1, phys - (host_pinned && g == 0 ? 1 : 0));
+    }
+    int assigned[kMaxGroups] = {};
     std::vector<int> wg((size_t) n_);
     for (int i = 0; i < n_; ++i) {
-        wg[(size_t) i] = i % G;
-        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], groups[(size_t) (i % G)])) {
+        int best = 0;
+        for (int g = 1; g < G; ++g) {
+            const int64_t lhs = (int64_t) (assigned[g] + 1) * quota[(size_t) best];
+            const int64_t rhs = (int64_t) (assigned[best] + 1) * quota[(size_t) g];
+            if (lhs < rhs || (lhs == rhs && quota[(size_t) g] > quota[(size_t) best])) best = g;
+        }
+        ++assigned[best];
+        wg[(size_t) i] = best;
+        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], groups[(size_t) best])) {
             basalt::log::warn("basalt", "expert pool: cannot pin worker %d to its L3 group", i);
             return false;
         }
     }
+    host_group_ = host_pinned ? 0 : -1;
+    host_tid_ = host_pinned ? std::this_thread::get_id() : std::thread::id{};
+    for (int g = 0; g < kMaxGroups; ++g) group_workers_[g] = g < G ? assigned[g] : 0;
     cpu_group_ = std::move(cg);
     worker_group_ = std::move(wg);
     n_groups_ = G;
@@ -33,6 +55,7 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
 }
 
 int ExpertPool::group_here() const {
+    if (host_group_ >= 0 && std::this_thread::get_id() == host_tid_) return host_group_;
     const int c = basalt::platform::current_cpu();
     return c >= 0 && c < (int) cpu_group_.size() && cpu_group_[(size_t) c] >= 0 ? cpu_group_[(size_t) c] : 0;
 }

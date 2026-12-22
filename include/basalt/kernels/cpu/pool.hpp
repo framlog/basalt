@@ -147,6 +147,7 @@ public:
     bool split_by_groups(const std::vector<std::vector<int>>& groups);
     static constexpr int kMaxGroups = 4;
     int groups() const { return n_groups_; }
+    int group_worker_count(int g) const { return g >= 0 && g < n_groups_ ? group_workers_[g] : 0; }
     /// The group of the processor the calling thread runs on (0 without split_by_groups).
     int group_here() const;
     /// Warming (with split_by_groups): byte ranges read into the caches of the group that computes them, by the parked
@@ -343,6 +344,9 @@ private:
     // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its
     // task list (epoch << 32 | tasks << 16 | next index); the gate/up and down parts per expert in each list
     int n_groups_ = 0;
+    int host_group_ = -1;
+    std::thread::id host_tid_{};
+    int group_workers_[kMaxGroups] = {};
     std::vector<int> worker_group_, cpu_group_;
     struct alignas(64) GroupHead {
         std::atomic<uint64_t> h{0};
@@ -370,6 +374,8 @@ private:
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
+    /// Publishes the current split_multi_batch as a grouped L3-local batch (mode 9) when eligible. Caller must call idle_stop() first.
+    bool try_begin_grouped_batch(const NativeFmt& f, int nb, uint32_t& ep, int& tasks);
     // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
     uint32_t pend_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;
@@ -380,6 +386,8 @@ private:
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
+    struct Mx8PoolBuf;
+    std::unique_ptr<Mx8PoolBuf> mx8_buf_;                  ///< lazy hoisted MXFP8 activation prep cache (null for non-MXFP8)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

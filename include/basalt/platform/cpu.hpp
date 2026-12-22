@@ -90,6 +90,8 @@ CoreClasses core_classes(const std::vector<int>& cpus, std::vector<long>& capaci
 
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
+/// Pins the calling thread to the listed logical processors.
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus);
 
 /// Reduce the calling thread's CPU scheduling priority for optional background work.
 bool lower_thread_priority();

@@ -112,6 +112,10 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     }
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+    if (mx8_buf_ && mx8_buf_->gu_ready) {
+        mx8_gu_rows_prepped(jf, j.blob, mx8_buf_->gu_ptrs[e], j.nt, ff, r0, r1);
+        return;
+    }
     native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
 }
 
@@ -120,11 +124,16 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
     if (jf.sparse_down) {
-        const float* ff[MAXT];
-        for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
         static const bool avx512 = cpu_avx512_novbmi_ok();
-        if (avx512) mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
-        else mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        if (avx512) {
+            const uint8_t* hq[MAXT];
+            for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+            mxfp4_512_sparse_down_rows_q8_1(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, hq, j.nt, j.out, r0, r1);
+        } else {
+            const float* ff[MAXT];
+            for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+            mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        }
         return;
     }
     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
@@ -145,6 +154,12 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         } else if (stq_pair_supported(jf.d_type))
             stq_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
         else exl3_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+        return;
+    }
+    if (jf.d_type == GGML_TYPE_MXFP8 && mx8_buf_ && mx8_buf_->d_ready) {
+        const float* dp[MAXT];
+        for (int t = 0; t < j.nt; ++t) dp[t] = mx8_buf_->down_slot(e, t);
+        mx8_down_rows_prepped(jf, j.blob, dp, j.nt, j.out, r0, r1);
         return;
     }
     const void* hq[MAXT];
@@ -212,7 +227,15 @@ void ExpertPool::down_rows_done(int e, int r0, int r1) {
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
-    if (jf.sparse_down) return;
+    if (jf.sparse_down) {   // AVX-512 uses Q8_1 hidden activations; AVX2 reads FP32 sb.ff directly
+        static const bool avx512 = cpu_avx512_novbmi_ok();
+        if (avx512) {
+            const int nf = (int) jf.n_ff;
+            for (int t = 0; t < mjobs_[e].nt; ++t)
+                mxfp4_512_sparse_quant_q8_1(sb.ff[t], nf, sb.hq[t]);
+        }
+        return;
+    }
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
         const Exl3Isa isa = exl3_isa();
         float* gp[MAXT];
@@ -233,9 +256,15 @@ void ExpertPool::native_quantize(int e) {
             return;
         }
     }
-    for (int t = 0; t < mjobs_[e].nt; ++t)
-        if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
-        else native_quant_h(jf, sb.ff[t], sb.hq[t]);
+    for (int t = 0; t < mjobs_[e].nt; ++t) {
+        if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
+            act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
+        } else {
+            native_quant_h(jf, sb.ff[t], sb.hq[t]);
+            if (jf.d_type == GGML_TYPE_MXFP8 && mx8_buf_ && mx8_buf_->d_ready)
+                ggml_mxfp8_q8_0_prep((int) jf.n_ffk, sb.hq[t], mx8_buf_->down_slot(e, t));
+        }
+    }
     // This worker owns the quantized activation until the ready store.
     if constexpr (platform::kX86) {
         if (jf.down_sectors && nfmt_->down_sectors && sector_plans_)
