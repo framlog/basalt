@@ -419,6 +419,90 @@ int main() {
         }
         cudaFreeHost(h_rows);
     }
+    // proportional VMM lending preserves layer_weights ratios, and scratch lend after a non-scratch lend reuses mapped tail
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kExperts;
+        spec.diag_tier_vram = 24;
+        spec.admit_uses = 1;
+        spec.layer_weights = {1.5f, 1.f, 0.5f};
+        spec.lend_segment = 2ull << 20;
+        spec.proportional_lend = true;
+        core::ExpertTier tier(spec);
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::LoadPlan plan;
+        std::string err;
+        core::ExpertTier::Reserve reserve;
+        bool ok = tier.open(reserve, h_rows, plan, err);
+        if (ok) {
+            core::Loader loader;
+            ok = loader.run(plan, err) && tier.attach(err);
+        }
+        CHECK(ok);
+        auto held = [&](int l) {
+            int n = 0;
+            for (int e = 0; e < kExperts; ++e) n += tier.locate(l, e).dev != nullptr;
+            return n;
+        };
+        auto bytes_right = [&] {
+            std::vector<uint8_t> back(blob);
+            bool good = true;
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) {
+                    const core::ExpertTier::Source src = tier.locate(l, e);
+                    if (!src.dev) continue;
+                    good = good && cudaMemcpy(back.data(), src.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                           std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + (size_t) e) * blob, blob) == 0;
+                }
+            return good;
+        };
+        Lcg r{9876};
+        for (int t = 0; t < 200; ++t) {
+            tier.begin_token(1);
+            for (int l = 0; l < kLayers; ++l) {
+                const int32_t id = (int32_t) (r.next() % kExperts);
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(l, &id, 1, lk, err));
+                tier.promote(l, lk);
+                tier.pump(-1, core::ExpertTier::kAllPieces);
+            }
+        }
+        tier.settle();
+        const int64_t full = tier.slots();
+        size_t free_b = 0, total_b = 0;
+        CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+        const uint64_t arena = (uint64_t) full * blob;
+        CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 3, /*scratch=*/false));
+        const int64_t after_kv = tier.slots();
+        CHECK(after_kv < full && after_kv > 0);
+        CHECK(held(0) > held(1) && held(1) > held(2));
+        CHECK(bytes_right());
+        // Scratch lend while mapped_bytes < full_bytes must still reuse the remaining mapped tail in place.
+        CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+        CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 4, /*scratch=*/true, 0, 2));
+        CHECK(tier.lent_bytes() > 0 && tier.lent_data() != nullptr);
+        CHECK(cudaMemset(tier.lent_data(), 0xa5, tier.lent_bytes()) == cudaSuccess);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(bytes_right());
+        CHECK(tier.reclaim(err, /*restore_lent=*/true));
+        CHECK(tier.lent_bytes() == 0 && tier.lent_data() == nullptr && tier.slots() == full);
+        CHECK(bytes_right());
+        std::printf("expert_tier_test: proportional lend + partial-mapped scratch reuse ok (%d/%d/%d after KV lend)\n",
+                    held(0), held(1), held(2));
+        cudaFreeHost(h_rows);
+    }
     // a second card holding homes of its own: a lookup of one of them is a second card hit, and its slots hold the pack's bytes
     if (n_dev >= 2) {
         core::ExpertTierSpec spec;

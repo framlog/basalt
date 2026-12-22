@@ -129,6 +129,15 @@ void ExpertTier::settle() {
     }
 }
 
+void ExpertTier::poll_settle() {
+    drain_direct_pending();
+    if (!bulk_pending_.empty() || !d2d_pending_.empty() || ext_zero_pending_) {
+        (void) poll_bulk();
+        return;
+    }
+    land_all();
+}
+
 void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
@@ -769,12 +778,14 @@ void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
     if (far) {
         // A peer refill waiting for this merge can block the doorbell's input copy on the same copy engine.
         // Wait on the host so the peer can finish the visits the merge needs.
-        if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
-            basalt::log::error(s_.area.c_str(), "tier peer merge layer %d sync: %s", layer, cudaGetErrorString(ce));
-            tier_failed_ = true;
-            return;
+        if (ev) {
+            if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier peer merge layer %d sync: %s", layer, cudaGetErrorString(ce));
+                tier_failed_ = true;
+                return;
+            }
         }
-    } else {
+    } else if (ev) {
         cudaStreamWaitEvent(copy_stream_, ev, 0);
         cudaStreamWaitEvent(out_stream_, ev, 0);
     }
@@ -958,7 +969,7 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 }
 
 void ExpertTier::promote(int layer, const Lookup& lk) {
-    if (s_.diag_tier_frozen) return;
+    if (s_.diag_tier_frozen || !bulk_pending_.empty()) return;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss

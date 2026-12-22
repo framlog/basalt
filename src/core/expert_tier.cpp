@@ -56,6 +56,10 @@ ExpertTier::~ExpertTier() {
     if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
     for (cudaEvent_t e : events_) cudaEventDestroy(e);
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
+    for (const BulkChunk& c : bulk_chunks_)
+        if (c.ev) cudaEventDestroy(c.ev);
+    for (cudaEvent_t e : bulk_ev_pool_)
+        if (e) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
     close_fetch_scratch();
     close_direct_staging();

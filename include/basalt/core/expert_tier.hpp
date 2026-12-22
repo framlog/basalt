@@ -141,6 +141,9 @@ struct ExpertTierSpec {
     uint64_t lend_segment = 0;
     /// A prompt can read direct-file experts still mapped beside its workspace.
     bool keep_direct = false;
+    /// When true, VMM partial lending removes slots proportionally to each layer's base capacity
+    /// (preserving `layer_weights` ratios under long-context KV lending) instead of truncating all layers to a flat ceiling.
+    bool proportional_lend = false;
     /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
@@ -165,6 +168,8 @@ struct ExpertTierSpec {
     bool sparse_down = false;
     /// Target layers whose MXFP4 down planes may be packed in place when RAM and the main card each own experts.
     int mxfp4_sector_layers = 0;
+    /// --reproducible: keep prompt tier refills synchronous so placement stays deterministic.
+    bool reproducible = false;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -275,9 +280,15 @@ public:
     /// copied before it returns. Homes stay.
     void lend_all();
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
-    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
+    /// `untouched_prefix`: leading bytes of a mapped scratch loan that remained unmodified and may be reclaimed zero-copy.
+    /// `async_restore`: enqueue uniform scratch refill chunks on copy_stream_ without blocking for completion.
+    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, uint64_t untouched_prefix = 0,
+                 bool async_restore = false);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
+    /// Pure-CPU fixed-point solver: finds the smallest lend request (out_need) satisfying fixed_need + per_most_off * most_off
+    /// after proportional/tail segment lending, avoiding multi-round compaction loops.
+    bool plan_lend_bytes(uint64_t fixed_need, uint64_t per_most_off, uint64_t& out_need) const;
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
@@ -310,6 +321,7 @@ public:
     bool above_start_floor() const { return free_floor_ > start_floor_; }
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
+    bool reproducible() const { return s_.reproducible; }
 
     /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
     /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
@@ -380,6 +392,8 @@ public:
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();
+    /// Non-blocking settle: lands any completed async bulk-restore chunks without waiting on copy_stream_.
+    void poll_settle();
     /// Where a resident copy of (layer, e) lives: a main card slot, a second card slot or the pinned RAM tier; all null
     /// when only the file has it. Read-only: no stamp, no promotion.
     struct Source {
@@ -556,12 +570,18 @@ private:
     /// the copies (a placement the next lookup sees whatever the timing).
     bool restore(bool ranked_too);
     void restore_enqueue(bool ranked_too);
+    bool hotter_expert(size_t base, int32_t a, int32_t b) const;
+    int32_t claim_bulk_slot(int layer, int e, uint64_t bytes, uint64_t stamp = 0);
     bool bulk_place(int layer, int e, uint64_t stamp = 0);   ///< `stamp` 0: the next tick; else the recency the expert starts with
     bool place_with_reloc(int layer, int e, bool allow_base, uint64_t stamp = 0);
     bool rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
     bool resize_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
     bool base_ready();
+    bool poll_bulk();
     bool finish_bulk();
+    void recover_untouched(const uint8_t* loan_base, const uint8_t* loan_end);
+    void recycle_bulk_event(cudaEvent_t ev);
+    cudaEvent_t acquire_bulk_event();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// A lead tier's expert only RAM homes (no second card holds it): a lend and a take-back favour its copy.
     bool ram_homed(int layer, int e) const { return !ram_home_.empty() && ram_home_[(size_t) layer * n_expert_ + e] != 0; }
@@ -682,6 +702,13 @@ private:
         int32_t slot = -1;
     };
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
+    struct BulkChunk {
+        cudaEvent_t ev = nullptr;
+        size_t end_idx = 0;
+    };
+    std::vector<BulkChunk> bulk_chunks_;
+    std::vector<cudaEvent_t> bulk_ev_pool_;
+    size_t bulk_landed_ = 0;
     struct D2dPending {
         int layer = 0;
         int expert = 0;

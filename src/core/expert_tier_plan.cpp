@@ -4,6 +4,8 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
+#include "basalt/core/memcpy_batch.hpp"
+#include "basalt/core/route_report.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 
@@ -15,6 +17,27 @@
 
 namespace basalt::core {
 
+bool ExpertTier::hotter_expert(size_t base, int32_t a, int32_t b) const {
+    if (!looks_.empty()) {
+        const uint16_t la = looks_[base + a], lb = looks_[base + b];
+        if (la != lb) return la > lb;
+    }
+    const uint64_t sa = stamp_[base + a], sb = stamp_[base + b];
+    return sa != sb ? sa > sb : a < b;
+}
+
+int32_t ExpertTier::claim_bulk_slot(int layer, int e, uint64_t bytes, uint64_t stamp) {
+    const uint64_t at = stamp ? stamp : ++tick_;
+    uint64_t best = ~0ull;
+    const int32_t slot = oldest_slot(layer, /*homes_too=*/false, best, bytes);
+    if (slot < 0 || owner_[(size_t) slot] >= 0) return -1;
+    bulk_pending_.push_back({layer, e, slot});
+    owner_[(size_t) slot] = e;
+    busy_[(size_t) slot] = 1;
+    stamp_[(size_t) layer * n_expert_ + e] = at;
+    return slot;
+}
+
 void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
     std::vector<int32_t>& r = recall_[(size_t) layer];
@@ -23,8 +46,11 @@ void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
         if (o >= 0 && std::find(r.begin(), r.end(), o) == r.end()) r.push_back(o);
     }
     const size_t base = (size_t) layer * n_expert_;
+    // Prefer RAM-homed experts over peer-homed ones (copy_first), and use hotter_expert within each group.
     std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) {
-        return core::policy::copy_first(ram_homed(layer, a), stamp_[base + a], ram_homed(layer, b), stamp_[base + b]);
+        const bool ha = ram_homed(layer, a), hb = ram_homed(layer, b);
+        if (ha != hb) return ha;
+        return hotter_expert(base, a, b);
     });
 }
 
@@ -37,14 +63,8 @@ bool ExpertTier::recalled() const {
 bool ExpertTier::bulk_place(int layer, int e, uint64_t stamp) {
     if (bulk_submit_failed_ || !pinned(layer, e)) return false;
     const uint64_t bytes = blob_bytes_at(layer, e);
-    const uint64_t at = stamp ? stamp : ++tick_;
-    uint64_t best = ~0ull;
-    const int32_t slot = oldest_slot(layer, /*homes_too=*/false, best, bytes);
-    if (slot < 0 || owner_[(size_t) slot] >= 0) return false;
-    bulk_pending_.push_back({layer, e, slot});
-    owner_[(size_t) slot] = e;
-    busy_[(size_t) slot] = 1;
-    stamp_[(size_t) layer * n_expert_ + e] = at;
+    const int32_t slot = claim_bulk_slot(layer, e, bytes, stamp);
+    if (slot < 0) return false;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     if (const cudaError_t ce = cudaMemcpyAsync(dst, blob_of(layer, e), bytes, cudaMemcpyHostToDevice, copy_stream_);
         ce != cudaSuccess) {
@@ -153,6 +173,56 @@ bool ExpertTier::place_with_reloc(int layer, int e, bool allow_base, uint64_t st
     return true;
 }
 
+namespace {
+constexpr size_t kRestoreChunkSlots = 128;
+}  // namespace
+
+cudaEvent_t ExpertTier::acquire_bulk_event() {
+    if (!bulk_ev_pool_.empty()) {
+        cudaEvent_t e = bulk_ev_pool_.back();
+        bulk_ev_pool_.pop_back();
+        return e;
+    }
+    cudaEvent_t e = nullptr;
+    if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return e;
+}
+
+void ExpertTier::recycle_bulk_event(cudaEvent_t ev) {
+    if (ev) bulk_ev_pool_.push_back(ev);
+}
+
+bool ExpertTier::poll_bulk() {
+    if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_) return true;
+    if (bulk_submit_failed_ || !d2d_pending_.empty() || bulk_chunks_.empty()) return true;
+    while (!bulk_chunks_.empty()) {
+        const BulkChunk ch = bulk_chunks_.front();
+        const cudaError_t q = cudaEventQuery(ch.ev);
+        if (q == cudaErrorNotReady) break;
+        if (q != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier restore poll: %s", cudaGetErrorString(q));
+            bulk_submit_failed_ = true;
+            return finish_bulk();
+        }
+        bulk_chunks_.erase(bulk_chunks_.begin());
+        recycle_bulk_event(ch.ev);
+        for (; bulk_landed_ < ch.end_idx && bulk_landed_ < bulk_pending_.size(); ++bulk_landed_) {
+            const BulkPending& b = bulk_pending_[bulk_landed_];
+            res_[(size_t) b.layer * n_expert_ + b.expert] = b.slot;
+            busy_[(size_t) b.slot] = 0;
+        }
+    }
+    if (bulk_chunks_.empty() && bulk_landed_ >= bulk_pending_.size()) {
+        bulk_pending_.clear();
+        bulk_landed_ = 0;
+        ext_zero_pending_ = false;
+    }
+    return true;
+}
+
 bool ExpertTier::finish_bulk() {
     const bool base_ok = base_ready();
     if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_) return base_ok;
@@ -160,12 +230,15 @@ bool ExpertTier::finish_bulk() {
     if (ce != cudaSuccess)
         basalt::log::error(s_.area.c_str(), "tier restore sync: %s", cudaGetErrorString(ce));
     const bool ok = base_ok && !bulk_submit_failed_ && ce == cudaSuccess;
+    for (const BulkChunk& c : bulk_chunks_) recycle_bulk_event(c.ev);
+    bulk_chunks_.clear();
     if (ok) {
         for (const D2dPending& d : d2d_pending_) {
             res_[(size_t) d.layer * n_expert_ + d.expert] = d.dst_slot;
             busy_[(size_t) d.dst_slot] = 0;
         }
-        for (const BulkPending& b : bulk_pending_) {
+        for (size_t i = bulk_landed_; i < bulk_pending_.size(); ++i) {
+            const BulkPending& b = bulk_pending_[i];
             res_[(size_t) b.layer * n_expert_ + b.expert] = b.slot;
             busy_[(size_t) b.slot] = 0;
         }
@@ -192,7 +265,8 @@ bool ExpertTier::finish_bulk() {
             busy_[(size_t) d.src_slot] = 0;
             zero_slot(d.layer, d.dst_slot);
         }
-        for (const BulkPending& b : bulk_pending_) {
+        for (size_t i = bulk_landed_; i < bulk_pending_.size(); ++i) {
+            const BulkPending& b = bulk_pending_[i];
             recall(b.layer, b.slot, 1);
             owner_[(size_t) b.slot] = -1;
             busy_[(size_t) b.slot] = 0;
@@ -213,15 +287,75 @@ bool ExpertTier::finish_bulk() {
     }
     d2d_pending_.clear();
     bulk_pending_.clear();
+    bulk_landed_ = 0;
     bulk_submit_failed_ = false;
     ext_zero_pending_ = false;
     return ok;
+}
+
+void ExpertTier::recover_untouched(const uint8_t* loan_base, const uint8_t* loan_end) {
+    if (!loan_base || loan_end <= loan_base || recall_.empty() || lent_copies_.empty()) return;
+    for (int l = 0; l < n_layers_; ++l) {
+        const size_t base = (size_t) l * n_expert_;
+        const int64_t lo = base_lo_[(size_t) l], end = lo + live_n(l);
+        std::vector<int32_t>& r = recall_[(size_t) l];
+        size_t keep = 0;
+        for (size_t i = 0; i < r.size(); ++i) {
+            const int32_t e = r[i];
+            const uint8_t* p = lent_copies_[base + e];
+            if (p && res_[base + e] < 0 && p >= loan_base && p + blob_bytes_at(l, e) <= loan_end) {
+                int32_t found = -1;
+                for (int64_t s = lo; s < end; ++s) {
+                    if (owner_[(size_t) s] < 0 && !busy_[(size_t) s] && slot_ptr((int32_t) s) == p) {
+                        found = (int32_t) s;
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    owner_[(size_t) found] = e;
+                    res_[base + e] = found;
+                    lent_copies_[base + e] = nullptr;
+                    continue;
+                }
+            }
+            r[keep++] = e;
+        }
+        r.resize(keep);
+    }
 }
 
 void ExpertTier::restore_enqueue(bool ranked_too) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
     if (!base_ready()) return;   // cache_ may have been zeroed on stream 0, off copy_stream_
     const int64_t nb = base_slots();
+    std::vector<void*> batch_dsts;
+    std::vector<const void*> batch_srcs;
+    std::vector<size_t> batch_lens;
+    const auto flush_chunk = [&]() {
+        if (batch_dsts.empty()) return;
+        if (!core::memcpy_batch_async(batch_dsts, batch_srcs, batch_lens, copy_stream_)) {
+            for (size_t i = 0; i < batch_dsts.size(); ++i) {
+                if (const cudaError_t ce = cudaMemcpyAsync(batch_dsts[i], batch_srcs[i], batch_lens[i],
+                                                           cudaMemcpyHostToDevice, copy_stream_);
+                    ce != cudaSuccess) {
+                    basalt::log::error(s_.area.c_str(), "tier bulk copy: %s", cudaGetErrorString(ce));
+                    bulk_submit_failed_ = true;
+                    break;
+                }
+            }
+        }
+        batch_dsts.clear();
+        batch_srcs.clear();
+        batch_lens.clear();
+        if (!bulk_submit_failed_) {
+            if (cudaEvent_t ev = acquire_bulk_event()) {
+                if (cudaEventRecord(ev, copy_stream_) == cudaSuccess)
+                    bulk_chunks_.push_back({ev, bulk_pending_.size()});
+                else
+                    recycle_bulk_event(ev);
+            }
+        }
+    };
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
         int64_t empty = 0;
@@ -240,10 +374,18 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
                 if (owner_[(size_t) s] == e) return true;
             return false;
         };
-        const auto place = [&](int e) {
+        const auto place_batched = [&](int e) {
             if (!pinned(l, e) || held(e)) return true;
-            if (!bulk_place(l, e, lead_on_ ? core::policy::seed_stamp(top, put) : 0)) return false;
+            if (bulk_submit_failed_) return false;
+            const uint64_t bytes = blob_bytes_at(l, e);
+            const uint64_t st = lead_on_ ? core::policy::seed_stamp(top, put) : 0;
+            const int32_t slot = claim_bulk_slot(l, e, bytes, st);
+            if (slot < 0) return false;
             if (lead_on_) ++put;
+            batch_dsts.push_back(const_cast<uint8_t*>(slot_ptr(slot)));
+            batch_srcs.push_back(blob_of(l, e));
+            batch_lens.push_back((size_t) bytes);
+            if (batch_dsts.size() >= kRestoreChunkSlots) flush_chunk();
             --empty;
             return true;
         };
@@ -251,10 +393,10 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
         if (base_cap_.empty() && ext_cap_.empty()) {
             size_t used = 0;
             for (; used < r.size() && empty > 0; ++used)
-                if (!place(r[used])) break;
+                if (!place_batched(r[used])) break;
             r.erase(r.begin(), r.begin() + (ptrdiff_t) used);
             for (int k = 0; ranked_too && k < n_expert_ && empty > 0; ++k)
-                if (!place(ranked(l, k))) break;
+                if (!place_batched(ranked(l, k))) break;
         } else {
             // Multi-class slots: sort missing candidates largest-first and relocate smaller resident copies via BFS
             // augmenting paths (copy slots only; main-homed slots are never touched) so oversized kept slots never
@@ -275,7 +417,9 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
             }
             const size_t base = (size_t) l * n_expert_;
             std::stable_sort(keep_rem.begin(), keep_rem.end(), [&](int32_t a, int32_t b) {
-                return core::policy::copy_first(ram_homed(l, a), stamp_[base + a], ram_homed(l, b), stamp_[base + b]);
+                const bool ha = ram_homed(l, a), hb = ram_homed(l, b);
+                if (ha != hb) return ha;
+                return hotter_expert(base, a, b);
             });
             r = std::move(keep_rem);
             if (ranked_too && empty > 0) {
@@ -297,6 +441,7 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
             }
         }
     }
+    flush_chunk();
 }
 
 bool ExpertTier::restore(bool ranked_too) {
@@ -421,12 +566,16 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     }
     const bool seg = s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported();
     if (seg) {
-        // The arena's tail goes first, so a lend takes the deepest slot of every layer in turn: the layers with the most
-        // copies give up the most, down to a common level. The experts off the card then stay as even across the layers
-        // as the copies allow, and a prompt's staging (two layers of the most off the card) stays small.
+        // Default: take the deepest slot of every layer in turn so experts off the card stay even across layers.
+        // With proportional_lend: preserve layer_weights proportions under long-context lending.
         std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            const int la = layer_of[(size_t) a], lb = layer_of[(size_t) b];
             const int64_t ka = k_of[(size_t) a], kb = k_of[(size_t) b];
-            return ka != kb ? ka < kb : layer_of[(size_t) a] < layer_of[(size_t) b];
+            if (s_.proportional_lend) {
+                const int64_t lhs = ka * base_n(lb), rhs = kb * base_n(la);
+                if (lhs != rhs) return lhs < rhs;
+            }
+            return ka != kb ? ka < kb : la < lb;
         });
         phys_.resize((size_t) nb);
         for (int64_t i = 0; i < nb; ++i) phys_[(size_t) order[(size_t) i]] = (int32_t) i;
@@ -473,7 +622,9 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
     for (int l = 0; l < n_layers_; ++l) {
         const size_t base = (size_t) l * n_expert_;
         const int64_t lo = base_lo_[(size_t) l], kept = std::min(keep[(size_t) l], live_n(l));
-        // the layer's slots holding an expert, base then beside, the most recently used first
+        // The layer's slots holding an expert, base then beside, hottest first. Prompt lending uses the same
+        // use-aware victim order as admission: recency alone would let a cold but recently touched expert displace
+        // one that is routed repeatedly.
         held.clear();
         for (int64_t s = lo; s < lo + live_n(l); ++s)
             if (owner_[(size_t) s] >= 0) held.push_back((int32_t) s);
@@ -481,11 +632,9 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
             if (owner_[(size_t) s] >= 0) held.push_back((int32_t) s);
         std::stable_sort(held.begin(), held.end(), [&](int32_t a, int32_t b) {
             const int ea = owner_[(size_t) a], eb = owner_[(size_t) b];
-            const uint64_t sa = stamp_[base + ea], sb = stamp_[base + eb];
             const bool ha = ram_homed(l, ea), hb = ram_homed(l, eb);
-            if (core::policy::copy_first(ha, sa, hb, sb)) return true;
-            if (core::policy::copy_first(hb, sb, ha, sa)) return false;
-            return ea < eb;
+            if (ha != hb) return ha;
+            return hotter_expert(base, ea, eb);
         });
         // A layer with no kept slots must recall all its experts, even those hot in the previous layer.
         std::fill(hot.begin(), hot.end(), 0);
@@ -628,7 +777,9 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
         for (int32_t e : before_e)
             if (e >= 0 && !hot[(size_t) e] && std::find(r.begin(), r.end(), e) == r.end()) r.push_back(e);
         std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) {
-            return core::policy::copy_first(ram_homed(l, a), stamp_[base + a], ram_homed(l, b), stamp_[base + b]);
+            const bool ha = ram_homed(l, a), hb = ram_homed(l, b);
+            if (ha != hb) return ha;
+            return hotter_expert(base, a, b);
         });
         auto drop = [&](int64_t s) {
             const int32_t o = owner_[(size_t) s];
@@ -654,6 +805,38 @@ const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) 
     // A segment boundary can cut a slot. Check both ends against the final loan after all retries.
     const uint8_t* base = cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_);
     return p >= base && p + blob_bytes_at(layer, expert) <= base + untouched ? p : nullptr;
+}
+
+bool ExpertTier::plan_lend_bytes(uint64_t fixed_need, uint64_t per_most_off, uint64_t& out_need) const {
+    if (tier_failed_ || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    free_b += lent_bytes_;
+    const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
+    const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_;
+    const int64_t seg = cache_.segment_bytes();
+    if (seg <= 0 || mapped <= 0) return false;
+    const int64_t max_k = mapped / seg;
+    for (int64_t k = 0; k <= max_k; ++k) {
+        const int64_t keep_b = mapped - k * seg;
+        const int64_t kept_slots = cache_.slots_within(keep_b);
+        int64_t most = 0;
+        if (per_most_off > 0) {
+            for (int l = 0; l < n_layers_; ++l) {
+                int64_t keep = 0;
+                while (keep < live_n(l) && phys_[(size_t) (base_lo_[(size_t) l] + keep)] < kept_slots) ++keep;
+                most = std::max<int64_t>(most, n_expert_ - keep);
+            }
+        }
+        const uint64_t need = fixed_need + per_most_off * (uint64_t) most;
+        const uint64_t pot_free = free_b + (k > 0 ? beside : 0) + (uint64_t) (k * seg);
+        if (pot_free >= need + free_floor_) {
+            out_need = need;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
@@ -687,7 +870,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
     }
     settle();
     const int64_t had = slots();
-    const bool reuse = scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_bytes();
+    const bool reuse = scratch && keep_b < mapped;
     const uint8_t* save_end = reuse ? cache_.device_slot(0) + keep_b + std::min<uint64_t>(preserve, mapped - keep_b) : nullptr;
     keep_hottest(keep, save_end, staged_layers);
     if (tier_failed_) return false;
@@ -707,7 +890,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
         }
     }
     const int64_t now = cache_.mapped_bytes() - (int64_t) lent_bytes_;
-    basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
+    basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their hottest experts)",
                       (double) (beside + (uint64_t) (mapped - now)) / 1073741824.0, (long long) slots(), (long long) had);
     return true;
 }
@@ -731,19 +914,22 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
-bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
+bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, uint64_t untouched_prefix,
+                         bool async_restore) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
-    if (lent_bytes_) {
+    const bool had_scratch = lent_bytes_ > 0;
+    const uint8_t* loan_base = had_scratch ? (cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_)) : nullptr;
+    const uint8_t* loan_end =
+        had_scratch ? (loan_base + std::min<uint64_t>(untouched_prefix, lent_bytes_)) : nullptr;
+    if (had_scratch) {
         lent_bytes_ = 0;
         count_live();
-        if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
-        return true;
+        if (untouched_prefix > 0) recover_untouched(loan_base, loan_end);
     }
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
     // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
-    // graph capture or kernel module loading when vram-reserve-mib is 0. On v8 tiered caches, once decode has started
-    // (token_ > 0), modules and graphs are already resident, so 128 MiB of scratch headroom above free_floor_ suffices.
+    // graph capture or kernel module loading when vram-reserve-mib is 0.
     const bool v8_tier = any_per_expert();
     const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
     const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
@@ -758,14 +944,31 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         const bool all = free_b >= free_floor_ + (uint64_t) lent;
         const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
         const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
-        std::string e;
-        const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
-        count_live();
-        if (!ok || !all)
-            basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
-                              (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
-                              ok ? "" : ": ", e.c_str());
-        if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        if (all || room >= cache_.segment_bytes()) {
+            std::string e;
+            const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
+            count_live();
+            if (!ok || !all)
+                basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
+                                  (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
+                                  ok ? "" : ": ", e.c_str());
+            if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+            return true;
+        }
+    }
+    if (had_scratch) {
+        if (restore_lent) {
+            if (async_restore && base_cap_.empty() && ext_cap_.empty()) {
+                restore_enqueue(false);
+                if (bulk_submit_failed_ && !finish_bulk()) {
+                    err = s_.name + ": failed to restore the VRAM expert tier";
+                    return false;
+                }
+            } else if (!restore(false)) {
+                err = s_.name + ": failed to restore the VRAM expert tier";
+                return false;
+            }
+        }
         return true;
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
@@ -967,6 +1170,14 @@ void ExpertTier::grow_start() {
     if (direct_vram_ssd_) seed_direct_ext();
     else if (recalled()) restore_enqueue(true);   // what a shrink or lend took off the card goes back first
     else seed_copies_enqueue(n, /*base_shares=*/false);
+    if (ext_zero_pending_ && bulk_chunks_.empty()) {
+        if (cudaEvent_t ev = acquire_bulk_event()) {
+            if (cudaEventRecord(ev, copy_stream_) == cudaSuccess)
+                bulk_chunks_.push_back({ev, bulk_pending_.size()});
+            else
+                recycle_bulk_event(ev);
+        }
+    }
 }
 
 bool ExpertTier::grow_finish() { return finish_bulk(); }
