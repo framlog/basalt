@@ -386,6 +386,7 @@ Session::~Session() {
     }
     if (stream_) cudaStreamSynchronize(stream_);
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
+    if (sync_ev_) cudaEventDestroy(sync_ev_);
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -397,6 +398,12 @@ Session::~Session() {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
+cudaError_t Session::wait_stream() const {
+    const cudaError_t rec = cudaEventRecord(sync_ev_, stream_);
+    if (rec != cudaSuccess) return rec;
+    return core::window_sync::host_sync(sync_ev_);
+}
+
 bool Session::init(std::string& err) {
     if (m_.tp2()) return init_tp2(err);
     stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
@@ -406,6 +413,10 @@ bool Session::init(std::string& err) {
             err = "cannot create an event";
             return false;
         }
+    if (cudaEventCreateWithFlags(&sync_ev_, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
+        err = "cannot create a sync event";
+        return false;
+    }
     w_ = m_.batch().solo;
     // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
     const bool mtp = m_.mtp() != nullptr;

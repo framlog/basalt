@@ -745,8 +745,12 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     prompt_reserve_bytes_ = sizing.prompt_room;
     const core::ExpertTier::Reserve res = tier_reserve(sizing);
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
-    if (tier_->pool() && tier_->pool()->groups() == 0)
-        (void) tier_->pool()->split_by_groups(basalt::platform::cpu_l3_groups(/*respect_affinity=*/true));
+    if (tier_->pool() && tier_->pool()->groups() == 0) {
+        const auto groups = basalt::platform::cpu_l3_groups(/*respect_affinity=*/true);
+        main_cpus_.clear();
+        for (const auto& grp : groups) main_cpus_.insert(main_cpus_.end(), grp.begin(), grp.end());
+        if (!tier_->pool()->split_by_groups(groups)) main_cpus_.clear();
+    }
     stage_experts_ = g.n_expert;
     return true;
 }
@@ -801,6 +805,8 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     const bool decode_copies = automatic_copies(req) && !req.reproducible;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, decode_copies, err)))
         return {model::Status::Error, "mistral5: " + err};
+    // The doorbell thread has inherited groups[0] (CCD0); let the main thread float across all cores.
+    if (!main_cpus_.empty()) (void) basalt::platform::pin_current_thread_to_cpus(main_cpus_);
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies

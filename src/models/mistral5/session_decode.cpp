@@ -39,9 +39,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
+    bool synced = false;
     for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
         const int n = std::min(w_.R, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
+        synced = false;
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
@@ -149,12 +151,13 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (!want) continue;
         bool compact = false;
         const int32_t* p = draw(r, t0, head, stream_, err, &compact);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
+        if (!p || wait_stream() != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
         if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
             p = draw(r, t0, head, stream_, err, nullptr);
-            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
+            if (!p || wait_stream() != cudaSuccess)
                 return {model::Status::Error, "mistral5: the pick failed"};
         }
+        synced = true;
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -172,7 +175,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 return {model::Status::Error, "mistral5: the tensor pair's window failed"};
             }
         }
-    } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
+    } else if (!synced && wait_stream() != cudaSuccess) {
         return {model::Status::Error, "mistral5: the window failed"};
     }
     stale_ = false;

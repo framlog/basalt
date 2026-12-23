@@ -298,6 +298,7 @@ private:
     bool evict_graphs(int64_t keep_keys = -1);
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
+    cudaError_t wait_stream() const;
     bool settle(int64_t pos, std::string& err);
     void running_view(core::RunningState& st) const;
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
@@ -448,7 +449,7 @@ private:
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge
     cudaStream_t side_ = nullptr;
-    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr, sync_ev_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     Work w_;                                  // a window's (the shared BatchScratch::solo)

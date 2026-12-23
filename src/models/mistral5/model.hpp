@@ -316,6 +316,7 @@ private:
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<TpPromptPath> tp_prompt_;
     std::unique_ptr<BatchScratch> batch_[2];
+    std::vector<int> main_cpus_;
     mutable core::SharedKvPool kv_pool_[2];
 };
 
