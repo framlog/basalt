@@ -842,6 +842,22 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
+void PromptPath::route_bf16(const uint16_t* hi, const uint16_t* lo, int rows, const uint16_t* router, const float* bias,
+                            const bk::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw,
+                            float* lat, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int64_t E = g.n_embd;
+    if (first_pending_) {
+        std::string err;
+        if (!issue(0, rows, err)) throw std::runtime_error(err);
+        first_pending_ = false;
+    }
+    gemm_xb(lat_down, g.n_latent, E, hi, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, hi, rows, rlog, g.n_expert, false, st);
+    gemm_xb(router, g.n_expert, E, lo, rows, rlog, g.n_expert, true, st);
+    bk::router_select(rlog, bias, rows, ra, ids, rw, st);
+}
+
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
     return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
 }
@@ -910,9 +926,12 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
 }
 
 bool PromptPath::prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
-                                    uint32_t*& k_panels, float*& q_panels, cudaStream_t st) {
+                                    uint32_t*& k_panels, float*& q_panels, cudaStream_t st, float** extra_scores,
+                                    int64_t* extra_score_cap) {
     k_panels = nullptr;
     q_panels = nullptr;
+    if (extra_scores) *extra_scores = nullptr;
+    if (extra_score_cap) *extra_score_cap = 0;
     const Geometry& g = m_.geo();
     const int n_panel = (rows / 32) * 32;
     if (!began_ || heads != 4 || g.idx_dim != kIdxDim || n_panel <= 0 || pos_end <= g.top_k || pos_end > INT32_MAX)
@@ -921,20 +940,51 @@ bool PromptPath::prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const f
     const size_t key_bytes = idx_panel_key_bytes((int) pos_end);
     const size_t key_aligned = align256_b(key_bytes);
     const size_t q_bytes = idx_panel_query_bytes(n_panel);
+    const size_t need = key_aligned + q_bytes;
     const size_t go_bytes =
         (size_t) w_->R * (size_t) std::max<int64_t>(g.gdp.out_cols(), (int64_t) heads * g.idx_dim) * 4u;
-    if (key_aligned + q_bytes > go_bytes) return false;
-    // w_->go is dead once idx_prepare finishes, but verify qf does not overlap [w_->go, w_->go + go_bytes).
-    const uintptr_t go0 = reinterpret_cast<uintptr_t>(w_->go), go1 = go0 + go_bytes;
     const uintptr_t qf0 = reinterpret_cast<uintptr_t>(qf);
     const uintptr_t qf1 = qf0 + (size_t) rows * (size_t) heads * (size_t) g.idx_dim * 4u;
-    if (qf0 < go1 && qf1 > go0) return false;
-    k_panels = reinterpret_cast<uint32_t*>(w_->go);
-    q_panels = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(w_->go) + key_aligned);
+    const uintptr_t sc0 = reinterpret_cast<uintptr_t>(w_->scores);
+    const uintptr_t sc1 = sc0 + (size_t) std::max<int64_t>(0, w_->score_cap) * sizeof(float);
+    const auto disjoint = [](uintptr_t a0, uintptr_t a1, uintptr_t b0, uintptr_t b1) { return a1 <= b0 || b1 <= a0; };
+
+    // Dead mid-span inside w_->proj: past QKV [0, qkv_end) and before w_->att (when split laid w_->att inside w_->proj).
+    const size_t qkv_end = align256_b((size_t) w_->R * ((size_t) g.n_head * g.head_dim + 2 * (size_t) g.head_dim) * 4u);
+    const uintptr_t proj0 = reinterpret_cast<uintptr_t>(w_->proj);
+    const uintptr_t att0 = reinterpret_cast<uintptr_t>(w_->att);
+    const uintptr_t dead0 = proj0 + qkv_end;
+    const size_t dead_bytes = (w_->att > w_->proj && dead0 < att0 && disjoint(dead0, att0, qf0, qf1))
+                                  ? (size_t) (att0 - dead0)
+                                  : 0;
+
+    uintptr_t panel_base = 0;
+    size_t extra_off = 0, extra_len = 0;
+    const uintptr_t go0 = reinterpret_cast<uintptr_t>(w_->go), go1 = go0 + go_bytes;
+    if (need <= go_bytes && disjoint(go0, go1, qf0, qf1)) {
+        panel_base = go0;
+        extra_off = dead0;
+        extra_len = dead_bytes;
+    } else if (dead_bytes >= need && disjoint(dead0, dead0 + need, sc0, sc1)) {
+        panel_base = dead0;
+        const size_t used = align256_b(need);
+        if (dead_bytes > used) {
+            extra_off = dead0 + used;
+            extra_len = dead_bytes - used;
+        }
+    } else {
+        return false;
+    }
+    k_panels = reinterpret_cast<uint32_t*>(panel_base);
+    q_panels = reinterpret_cast<float*>(panel_base + key_aligned);
     if (((uintptr_t) k_panels & 15u) != 0 || ((uintptr_t) q_panels & 15u) != 0 || ((uintptr_t) qf & 15u) != 0) {
         k_panels = nullptr;
         q_panels = nullptr;
         return false;
+    }
+    if (extra_scores && extra_score_cap && extra_len > (size_t) std::max<int64_t>(0, w_->score_cap) * sizeof(float)) {
+        *extra_scores = reinterpret_cast<float*>(extra_off);
+        *extra_score_cap = (int64_t) (extra_len / sizeof(float));
     }
     idx_panels(c, (int) pos_end, qf, n_panel, k_panels, q_panels, st);
     return true;

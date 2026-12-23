@@ -89,7 +89,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.att = chunk ? scratch : f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
-    w.ffh = f((chunk && g.adapter_rank > 0 ? std::min(R, kAdaptedRows) : RW) * wide);
+    const bool skip_dec = chunk && share && g.adapter_rank == 0;
+    w.ffh = skip_dec ? nullptr : f((chunk && g.adapter_rank > 0 ? std::min(R, kAdaptedRows) : RW) * wide);
     w.xq = a(q8_bytes(RW, wide));
     w.xp = batch && R > kRows ? a(bk::native_mxfp8_packed_bytes((int) ((wide + 127) / 128 * 128), R)) : nullptr;
     // The router and latent projection finish before the expert rows arrive. If those rows
@@ -100,24 +101,29 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.lat = fit ? (w.upd ? w.upd + logits : nullptr) : f(latent);
     w.latn = overlay && fit ? w.xr : share ? w.lat : f(latent);
     w.ids = (int32_t*) a((size_t) P * 4);
-    w.exq = a(q8_bytes(R, g.n_latent));
-    w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
-    w.ex_start = (int32_t*) a((size_t) (P + 2) * 4);
-    w.ex_ng = (int32_t*) a(4);
-    w.ex_dst = (int32_t*) a((size_t) P * 4);
-    w.ex_tok = (int32_t*) a((size_t) P * 4);
-    {
+    if (skip_dec) {
+        w.exq = w.ex_ptr = nullptr;
+        w.ex_start = w.ex_ng = w.ex_dst = w.ex_tok = nullptr;
+        w.ex_scr = nullptr;
+    } else {
+        w.exq = a(q8_bytes(R, g.n_latent));
+        w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
+        w.ex_start = (int32_t*) a((size_t) (P + 2) * 4);
+        w.ex_ng = (int32_t*) a(4);
+        w.ex_dst = (int32_t*) a((size_t) P * 4);
+        w.ex_tok = (int32_t*) a((size_t) P * 4);
         bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
         bk::native_expert_gateless(L, g.clamp);
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
     w.ex_rows = share ? scratch : f(pairs);
-    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
+    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (or w.upd when larger)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = temp(w.score_cap, w.upd);
+    if (chunk && share && w.scores == w.upd) w.score_cap = std::max<int64_t>(w.score_cap, hidden);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
-    w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
+    w.attn_scr = skip_dec ? nullptr : a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
     w.io = (int32_t*) a((size_t) (g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {

@@ -133,12 +133,18 @@ public:
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
+    /// Same as route() consuming pre-split BF16 (hi, lo) rows emitted directly by stream_step.
+    void route_bf16(const uint16_t* hi, const uint16_t* lo, int rows, const uint16_t* router, const float* bias,
+                    const basalt::kernels::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids,
+                    float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
-    /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
+    /// Pack paired-head SDSA indexer key and query panels into dead w_->go or dead w_->proj gap scratch (zero extra VRAM),
+    /// optionally exposing any unused dead gap bytes as a wider score buffer.
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
-                            uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
+                            uint32_t*& k_panels, float*& q_panels, cudaStream_t st, float** extra_scores = nullptr,
+                            int64_t* extra_score_cap = nullptr);
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);

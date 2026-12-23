@@ -199,8 +199,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
-        gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+        gdp_conv_prompt_gram(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = w.prompt_rows(rows);
@@ -265,8 +264,11 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         uint32_t* k_panels = nullptr;
         float* q_panels = nullptr;
+        float* extra_scores = nullptr;
+        int64_t extra_score_cap = 0;
         const int64_t pos_end = std::min(kb, backed_);
-        float* scores = w.scores;
+        float* scores_buf = w.scores;
+        int64_t score_cap = w.score_cap;
         bool screen = false;
         if (!use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work()) {
             // Only QKV remains live in the projection after idx_prepare. Lay out attention just past
@@ -280,17 +282,24 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                      (size_t) spare * sizeof(float) >= idx_panel_key_bytes((int) prompt_end) + idx_panel_query_bytes(nrows);
             if (screen) {
                 att = w.proj + w.R * ld;
-                scores = att + w.R * qd;
-                k_panels = reinterpret_cast<uint32_t*>(scores + 32 * kb);
+                scores_buf = att + w.R * qd;
+                score_cap = 32 * kb;
+                k_panels = reinterpret_cast<uint32_t*>(scores_buf + 32 * kb);
                 q_panels = reinterpret_cast<float*>(k_panels + idx_panel_key_bytes((int) prompt_end) / sizeof(*k_panels));
                 idx_panels(sc, (int) prompt_end, w.qf, nrows, k_panels, q_panels, stream_);
             } else {
-                prompt_->prepare_idx_panels(sc, pos_end, w.qf, nrows, H, k_panels, q_panels, stream_);
+                prompt_->prepare_idx_panels(sc, pos_end, w.qf, nrows, H, k_panels, q_panels, stream_, &extra_scores,
+                                            &extra_score_cap);
+                if (extra_scores) {
+                    scores_buf = extra_scores;
+                    score_cap = extra_score_cap;
+                }
             }
         }
         const int nr_panel = (nrows / 32) * 32;
-        const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
-        const int pass = screen ? 32 : !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
+        const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, score_cap / std::max<int64_t>(kb, 1)));
+        int pass = screen ? 32 : (!use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_, g_.n_head, m_.kv_fmt(), !use_q8) : limit);
+        if (!screen && k_panels && q_panels && pass >= 32) pass = (pass / 32) * 32;
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
@@ -305,7 +314,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     const int take = g0 + gn - r0 >= 128 ? 128 : n;
                     if (idx_panel_select(q_panels + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H,
                                          pos + r0, k_panels, take, (int) (prompt_end - nrows + r0 + take),
-                                         scores, (int) kb, selected, w.top_scr, stream_)) {
+                                         scores_buf, (int) kb, selected, w.top_scr, stream_)) {
                         n = take;
                         continue;
                     }
@@ -318,19 +327,19 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                 if (n_panel > 0) {
                     if (lead > 0)
                         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, lead, H, g_.top_k,
-                                   sc, kb, scores, kb, stream_);
+                                   sc, kb, scores_buf, kb, stream_);
                     idx_panel_scores(q_panels + (size_t) p_off * g_.idx_dim, w.qw + (size_t) p_off * H, pos + p_off,
-                                     n_panel, g_.top_k, k_panels, (int) pos_end, scores + (size_t) lead * kb, kb, stream_);
+                                     n_panel, g_.top_k, k_panels, (int) pos_end, scores_buf + (size_t) lead * kb, kb, stream_);
                     const int done = lead + n_panel;
                     if (done < n)
                         idx_scores(w.qf + (size_t) (r0 + done) * H * g_.idx_dim, w.qw + (size_t) (r0 + done) * H,
-                                   pos + r0 + done, n - done, H, g_.top_k, sc, kb, scores + (size_t) done * kb, kb,
+                                   pos + r0 + done, n - done, H, g_.top_k, sc, kb, scores_buf + (size_t) done * kb, kb,
                                    stream_);
                 } else {
                     idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc,
-                               kb, scores, kb, stream_);
+                               kb, scores_buf, kb, stream_);
                 }
-                idx_topk(scores, kb, pos + r0, n, g_.top_k, kb, selected, w.top_scr, stream_);
+                idx_topk(scores_buf, kb, pos + r0, n, g_.top_k, kb, selected, w.top_scr, stream_);
                 if (use_q8) window_attend(r0, n, sc, kb, nullptr);
             }
             if (!use_q8)   // a prompt chunk: a block per row, no chunk scratch
@@ -364,18 +373,24 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
 // card from the tier's table (and those off it through the doorbell, `ring`), their weighted sum's norm and the projection
 // back. moe_start up to the experts' launch (the CPU's begin at once), moe_finish from their merge: the block reads its
 // experts' input before its mixer, so the mixer and the shared expert run while the CPU works.
-void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out) {
-    moe_start(w, mw, x, rows, ring);
+void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out, bool xr_bf16) {
+    moe_start(w, mw, x, rows, ring, xr_bf16);
     moe_finish(w, mw, rows, ring, out);
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool xr_bf16) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
-        prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
-        adapt(w, {{At::LatDown, w.lat}}, g_.n_latent, x, rows, w.ad_zr);
+        if (xr_bf16) {
+            const uint16_t* hi = reinterpret_cast<const uint16_t*>(x);
+            prompt_->route_bf16(hi, hi + (size_t) rows * E, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw,
+                                w.lat, stream_);
+        } else {
+            prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+            adapt(w, {{At::LatDown, w.lat}}, g_.n_latent, x, rows, w.ad_zr);
+        }
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -560,7 +575,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
         if (b.moe.layer >= 0) {
-            step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
+            StreamRead moe_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
+            const bool use_bf16 = !fork && !touched(w, At::LatDown);
+            if (use_bf16) {
+                moe_rd.out = nullptr;
+                moe_rd.out_bf16 = reinterpret_cast<uint16_t*>(w.xr);
+                moe_rd.out_bf16_lo = moe_rd.out_bf16 + (size_t) rows * E;
+            }
+            step(moe_rd, attn, 2);
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
                 // When any expert is off the card, the router, the latent projection and what leaves the card go first,
@@ -582,7 +604,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {
-                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                moe(w, b.moe, w.xr, rows, true, w.routed, use_bf16);   // release the expert rows for the mixer
             }
         } else {
             step(attn, {}, 1);
