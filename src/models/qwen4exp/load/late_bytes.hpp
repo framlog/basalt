@@ -27,6 +27,9 @@ struct LateAsk {
     uint64_t draft_bind = 0;     ///< the drafter's bind (MtpDrafter, Dflash2Drafter, DmtpDrafter::bind_bytes)
     uint64_t pinned = 0;         ///< the host bytes locked after the cache (pinned_after_cache)
     uint64_t peer_prompt = 0;    ///< the main card's peer prompt-share buffers and host mappings
+    bool split = false;
+    bool peers = false;
+    bool tp = false;
 };
 
 /// The verify windows' device buffers at `rows` rows: the window arena and, beside it, the slots' (init_slots).

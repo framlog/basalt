@@ -386,7 +386,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
-    if (taps_hook_) {
+    if (ar_on() && taps_hook_) {
         const std::function<void()> f = std::move(taps_hook_);
         taps_hook_ = nullptr;
         if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
@@ -536,6 +536,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
+            for (auto& r : w.warm_rank) r.store(0, std::memory_order_relaxed);
             w.blob = nullptr;
             warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
         }
@@ -595,6 +596,11 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+    }
+    if (taps_hook_) {
+        const std::function<void()> f = std::move(taps_hook_);
+        taps_hook_ = nullptr;
+        if (df_taps_event() != nullptr) f();
     }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
@@ -696,7 +702,7 @@ void Verifier::set_plan_slot() {
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
     sink_.ext_kind = nullptr;   // the host-planned sink carries no device kind table
-    sink_.staging_cap = kStagingHost;
+    sink_.staging_cap = staging_ != nullptr ? kStagingHost : 0;
 }
 
 // Flag B only rises.

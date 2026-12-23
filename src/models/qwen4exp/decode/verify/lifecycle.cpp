@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -30,6 +31,7 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -231,7 +233,7 @@ void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_
     plan_i32_ = ((4 + (cap + 1) + cap + cap + 1) & ~1ll) + 4 * cap + (cap + 1) + 1;
 }
 
-uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t) {
+uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t, bool need_host_staging) {
     const basalt::kernels::QsaShapes s = shapes_of(g);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) k;
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
@@ -263,10 +265,11 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
     tail_snap_ = b.take<float>(nQ * TS);
     logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
-    shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
+    shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N);
+    hit_out_ = need_host_staging ? b.take<float>(T * K * N) : nullptr;
     hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
     plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16);
-    staging_ = b.take<uint8_t>((uint64_t) kStagingHost * basalt::kernels::cpu::expert_layout().max_blob);
+    staging_ = need_host_staging ? b.take<uint8_t>((uint64_t) kStagingHost * basalt::kernels::cpu::expert_layout().max_blob) : nullptr;
     hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
     uint64_t nat_act = (N / 32) * 36, nat_scratch = basalt::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff);
     for (const auto& f : basalt::kernels::cpu::expert_layout().fmt) {   // the EXL3 types need more of both
@@ -323,14 +326,35 @@ int Verifier::plan_rows(const ModelGeometry& g, int64_t k, int max_t) {
     return max_t;
 }
 
+bool Verifier::host_staging_needed(const ModelGeometry& g, int64_t k, int max_t, bool split, bool peers) {
+    if (g.dense()) return false;
+    if (peers && g.adapters != nullptr && g.adapters->experts()) return true;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native) return true;
+    max_t = plan_rows(g, k, max_t);
+    const int dm_cap = (std::min)((int) basalt::kernels::kVerifyDmMaxRows,
+                                  (int) (basalt::kernels::kDmCap / (std::max)((int64_t) 1, k)));
+    if (max_t > dm_cap) return true;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (l >= (int64_t) lay.fmt.size()) return true;
+        const auto& f = lay.fmt[(size_t) l];
+        if (!basalt::kernels::dec_moe_layer_ok(f, peers || split)) return true;
+        if (split && !peers && f.n_ff != 640) return true;
+        if (peers && f.gu_act == basalt::kernels::cpu::kNativeActF32 &&
+            (lay.has_per_expert(l) || !basalt::kernels::exl3_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)))
+            return true;
+    }
+    return false;
+}
+
 uint64_t Verifier::arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
-                               int64_t max_cells, int max_t) {
+                               int64_t max_cells, int max_t, bool need_host_staging) {
     max_t = plan_rows(g, k, max_t);
     Verifier v;
     v.head_on_ = head != nullptr;
     if (head != nullptr) v.head_form_ = *head;
     v.size_window(n_vocab, g, max_cells, k, max_t);
-    return v.carve(nullptr, g, k, max_t);
+    return v.carve(nullptr, g, k, max_t, need_host_staging);
 }
 
 void Verifier::prepare_device() {
@@ -446,7 +470,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 
     // ---- the device arena: the same sequence counted, then carved
-    const uint64_t arena_b = carve(nullptr, g, ss.k, max_t);
+    const bool split_stage = lb_ != 0 || le_ != g.n_layers;
+    const bool has_peers = peer_ != nullptr || !xpeers_.empty();
+    const bool host_staging = tp_sync_ == nullptr && (hits.h_res == nullptr || host_staging_needed(g, ss.k, max_t, split_stage, has_peers));
+    const uint64_t arena_b = carve(nullptr, g, ss.k, max_t, host_staging);
     arena_held_ = arena_b;
     if (cudaMalloc(&arena_, arena_b) != cudaSuccess) {
         err = "verify: the device arena (" + std::to_string(arena_b >> 20) + " MiB) does not fit";
@@ -466,7 +493,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
-    carve((uint8_t*) arena_, g, ss.k, max_t);
+    carve((uint8_t*) arena_, g, ss.k, max_t, host_staging);
     if (v8_descs_ != nullptr) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         std::vector<basalt::kernels::Exl3ExpertDesc> hd((size_t) g.n_layers * (size_t) g.n_expert);
@@ -484,7 +511,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             return false;
         }
     }
-    sink_.staging_cap = kStagingHost;
+    sink_.staging_cap = staging_ != nullptr ? kStagingHost : 0;
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&sh_cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: stream create failed";

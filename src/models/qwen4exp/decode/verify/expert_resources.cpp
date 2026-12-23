@@ -271,9 +271,14 @@ bool Verifier::dm_init(std::string& err) {
         CpuWarm* w = new CpuWarm;
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
-        w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
+        w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->n_ff = (int) lay.fmt[0].n_ff; w->k = (int) K;
+        w->src = warm_src_;
+        w->pool = warm_pool_;
         w->bytes = lay.fmt[0].bytes;
+        w->up_off = lay.fmt[0].relu2_cap <= 0.f ? lay.fmt[0].up_off : 0;
         w->down_off = lay.fmt[0].down_off;
+        w->gu_row = lay.fmt[0].gu_row;
+        w->d_row = lay.fmt[0].d_row;
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }

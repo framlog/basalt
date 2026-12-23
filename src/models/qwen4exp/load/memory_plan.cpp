@@ -693,6 +693,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? g.n_layers : 0;
     la.draft_bind = k.draft_bind;
     la.peer_prompt = peer_prompt.main;
+    la.split = split;
+    la.peers = peer;
+    la.tp = false;
     // the free memory the start sizes its cache from: after the prompt path's handle and the windows' kernel tables
     const int64_t sizing_free = (int64_t) c.free - (int64_t) (c.weights + c.workspace + c.kv + serve::kPromptHandleBytes);
     const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_bytes(la, rows); };

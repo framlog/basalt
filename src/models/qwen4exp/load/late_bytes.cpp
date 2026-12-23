@@ -19,7 +19,8 @@ constexpr int64_t kGraphBytesPerCount = 22ll << 20;
 
 uint64_t window_bytes(const LateAsk& a, int rows) {
     if (!a.serve) return 0;
-    return basalt::core::Verifier::arena_bytes(*a.g, a.head, a.n_vocab, a.k, a.max_cells, rows) +
+    const bool hs = !a.tp && basalt::core::Verifier::host_staging_needed(*a.g, a.k, rows, a.split, a.peers);
+    return basalt::core::Verifier::arena_bytes(*a.g, a.head, a.n_vocab, a.k, a.max_cells, rows, hs) +
            basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows);
 }
 

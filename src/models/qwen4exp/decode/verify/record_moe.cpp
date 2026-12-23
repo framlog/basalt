@@ -140,6 +140,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         }
         stamp(l, 20);
     } else {
+        if (v_.staging_ == nullptr || v_.hit_out_ == nullptr) {
+            err = "verify: host-planned MoE tail requires staging buffers";
+            return false;
+        }
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
             wait_flag_ge_or(v_.m_flagA_, ring, v_.skip_, cs);
             copy_i32_from_mapped_unless(pl, v_.m_plan_, v_.plan_i32_, v_.skip_, ring, cs);

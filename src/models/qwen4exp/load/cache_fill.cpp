@@ -257,7 +257,8 @@ int cache_fill(Context& context) {
         const basalt::core::NativeHead::Form st_form = st.head.loaded() ? st.head.form() : basalt::core::NativeHead::Form{};
         const basalt::core::WeightRef* st_wo = st.wt.find("output.weight");   // a stage without the head has no windows' logits
         const uint64_t verify_arena = o.serve && st_wo != nullptr ? basalt::core::Verifier::arena_bytes(
-            g, st.head.loaded() ? &st_form : nullptr, st_wo->ne1, st.ss.k, st.ss.qsa_states[st.ss.qsa_primary()].max_cells, rows) : 0;
+            g, st.head.loaded() ? &st_form : nullptr, st_wo->ne1, st.ss.k, st.ss.qsa_states[st.ss.qsa_primary()].max_cells, rows,
+            basalt::core::Verifier::host_staging_needed(g, st.ss.k, rows, true, o.peer_device >= 1)) : 0;
         st.window_arena_planned = verify_arena;
         // what this stage allocates after its cache, from the sizing functions that allocate it
         auto post_cache_bytes = [&]() -> uint64_t {

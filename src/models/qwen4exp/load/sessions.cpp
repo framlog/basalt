@@ -500,7 +500,8 @@ int sessions(Context& context) {
                 if (o.serve) {
                     spc.verify_arena = stage_vocab > 0 ? basalt::core::Verifier::arena_bytes(
                         g, stage_head != nullptr ? &stage_form : nullptr, stage_vocab, stage_ss.k,
-                        stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows) : 0;
+                        stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows,
+                        basalt::core::Verifier::host_staging_needed(g, stage_ss.k, rows, true, o.peer_device >= 1)) : 0;
                     spc.verify_copies = (*context.pipe_batch_want && k == 1) ? 2 : 1;
                     if (slot_windows)
                         spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss.k, n_slots, rows);

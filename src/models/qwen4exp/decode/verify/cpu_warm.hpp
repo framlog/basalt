@@ -20,8 +20,9 @@ struct CpuWarm {
     std::vector<uint8_t> rq;  ///< [n_layers][n_expert][n_embd / 2]: per 32 values, value i in the low nibble of byte i
                               ///< and value i + 16 in its high nibble, each the code plus 8
     std::vector<float> rs;    ///< [n_layers][n_expert][n_embd / 32]
-    int n_expert = 0, n_embd = 0, k = 0;
-    size_t bytes = 0, down_off = 0;   ///< a blob's bytes, where its down rows start
+    int n_expert = 0, n_embd = 0, n_ff = 0, k = 0;
+    size_t bytes = 0, up_off = 0, down_off = 0, gu_row = 0, d_row = 0;   ///< a blob's bytes, offsets, and row strides
+    const kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
     // the job in flight
     int layer = 0, n_tok = 0;
@@ -30,6 +31,7 @@ struct CpuWarm {
     std::vector<float> logits;                        ///< [kVerifyDmMaxRows][n_expert]
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};
+    alignas(64) std::atomic<int> warm_rank[kernels::cpu::ExpertPool::kMaxGroups];
     const uint8_t* blob = nullptr;                    ///< the expert to read, or null
     std::atomic<uint64_t> sink{0};
 };

@@ -127,8 +127,9 @@ public:
               int max_solo = basalt::kernels::kVerifySegMaxT);
     /// Device bytes for one session with max_cells cells, max_t rows and k experts per token. Both startup cache
     /// sizing and --gpu-plan use this estimate from the model geometry, head format and flags.
+    static bool host_staging_needed(const ModelGeometry& g, int64_t k, int max_t, bool split = false, bool peers = false);
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
-                                int64_t max_cells, int max_t);
+                                int64_t max_cells, int max_t, bool need_host_staging = true);
     /// Device bytes for the additional sessions in init_slots, with max_t rows and k experts per token.
     static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
     /// Load kernel modules and tables before measuring free memory for the expert cache.
@@ -446,7 +447,7 @@ public:
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
     /// start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && !tail_on() ? df_taps_ev_ : nullptr; }
+    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr ? df_taps_ev_ : nullptr; }
     /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once), when that graph
     /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
@@ -484,7 +485,7 @@ private:
     // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan
     void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
     // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
-    uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
+    uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t, bool need_host_staging = true);
     /// The windows run the tail now: always when the stage started with experts out of VRAM, and on a stage that started
     /// with every expert resident only while some are out (ar_off_); its zero-doorbell windows use nothing of the tail.
     bool tail_on() const { return dm_ != nullptr && !ar_on(); }

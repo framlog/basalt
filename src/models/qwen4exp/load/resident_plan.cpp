@@ -329,6 +329,8 @@ int resident_plan(Context& context) {
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
         auto& pool = pool_store.emplace(cpu::PoolCount{plan.pool_workers, plan.pool_workers_low}, affinity);
+        if (!o.no_pool && !pool.is_hybrid() && pool.groups() == 0)
+            pool.split_by_groups(basalt::platform::cpu_l3_groups(/*respect_affinity=*/true));
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",

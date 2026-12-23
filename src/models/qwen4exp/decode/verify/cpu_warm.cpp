@@ -126,19 +126,36 @@ void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
         basalt::platform::cpu_relax();
     }
     // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
-    // rows, so a read the doorbell cuts short has warmed the start of the computation
+    // rows, so a read the doorbell cuts short has warmed the start of the computation. When the pool is split into L3
+    // groups, each worker warms only its own group's rows (matching ExpertPool::warm_expert).
     if (c.blob == nullptr) return;
     uint64_t x = 0;
-    for (int part = 0; part < 2; ++part) {
-        const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
-        const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
-        const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
+    auto touch = [&](size_t r0, size_t r1, int rank, int count) {
+        if (r1 <= r0 || count <= 0) return;
+        const size_t per = ((r1 - r0 + (size_t) count - 1) / (size_t) count + 63) & ~(size_t) 63;
+        const size_t b0 = std::min(r1, r0 + per * (size_t) rank), b1 = std::min(r1, b0 + per);
         for (size_t o = b0; o < b1; o += 4096) {
-            if (stop.load(std::memory_order_relaxed)) { part = 2; break; }
+            if (stop.load(std::memory_order_relaxed)) return;
             const uint8_t* p = c.blob + o;
             const size_t n = std::min<size_t>(4096, b1 - o);
             for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
         }
+    };
+    const int G = c.pool ? c.pool->groups() : 0;
+    if (G >= 2 && c.n_ff > 0 && c.gu_row > 0 && c.d_row > 0) {
+        const int g = c.pool->group_here();
+        const int gW = std::max(1, c.pool->group_worker_count(g));
+        const int gw = c.warm_rank[g].fetch_add(1, std::memory_order_relaxed);
+        if (gw >= gW) return;
+        int flo = 0, fhi = 0, dlo = 0, dhi = 0;
+        kernels::cpu::ExpertPool::group_rows(g, G, c.n_ff, flo, fhi);
+        kernels::cpu::ExpertPool::group_rows(g, G, c.n_embd, dlo, dhi);
+        if (c.up_off > 0) touch((size_t) flo * c.gu_row, (size_t) fhi * c.gu_row, gw, gW);
+        touch(c.up_off + (size_t) flo * c.gu_row, c.up_off + (size_t) fhi * c.gu_row, gw, gW);
+        touch(c.down_off + (size_t) dlo * c.d_row, c.down_off + (size_t) dhi * c.d_row, gw, gW);
+    } else {
+        touch(0, c.down_off, w, W);
+        if (!stop.load(std::memory_order_relaxed)) touch(c.down_off, c.bytes, w, W);
     }
     if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);   // keeps the loads
 }

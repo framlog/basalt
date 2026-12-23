@@ -208,6 +208,9 @@ int cache_size(Context& context) {
         la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? (multi_gpu ? (*context.split_at)[0] : g.n_layers) : 0;
         la.draft_bind = (uint64_t) draft_bind;
         la.peer_prompt = peer_prompt.main;
+        la.split = multi_gpu;
+        la.peers = o.peer_device >= 1;
+        la.tp = tp_on;
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         if (o.peer_device >= 1 && peer_moe_tail_ok()) gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
@@ -232,7 +235,10 @@ int cache_size(Context& context) {
             }
         }
         context.window_arena_planned =
-            o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
+            o.serve ? basalt::core::Verifier::arena_bytes(
+                          g, la.head, n_vocab, la.k, la.max_cells, rows,
+                          !tp_on && basalt::core::Verifier::host_staging_needed(g, la.k, rows, multi_gpu, o.peer_device >= 1))
+                    : 0;
         // the start's graphs of the batch windows' bucketed row counts: what is left beside every expert, never a slot of
         // the expert cache
         o.window_graph_bytes =
