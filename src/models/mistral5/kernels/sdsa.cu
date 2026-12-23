@@ -352,82 +352,111 @@ __global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(const f
     idx_scores_wide_stage<kStream>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-// Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
+// Narrow (decode) stage: 4 rows x 64 keys per tile, 4 warps (16 keys/warp), double-buffered cp.async tiles with
+// query A-fragments cached in registers across tiles, 4 blocks/SM occupancy.
 constexpr int kDecScoreWarps = 4, kDecScoreRows = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
+constexpr int kDecTilesPerBlock = 16;
+
+__device__ __forceinline__ void dec_tile_issue(uint8_t (*sb)[kScoreLd], float* sks, const uint8_t* __restrict__ idx, int64_t cs,
+                                               int64_t key0, int64_t n) {
+    constexpr int kThreads = kDecScoreWarps * 32;
+    if (((cs | (uintptr_t) idx) & 15u) == 0u) {
+#pragma unroll
+        for (int i = threadIdx.x; i < kDecScoreKeys * (kIdxDim / 16); i += kThreads) {
+            const int kk = i >> 3, c = i & 7;
+            const int64_t key = key0 + kk;
+            cp_async16(&sb[kk][c * 16], idx + (size_t) min(key, n - 1) * cs + c * 16, key < n ? 16 : 0);
+        }
+    } else {
+#pragma unroll
+        for (int i = threadIdx.x; i < kDecScoreKeys * (kIdxDim / 4); i += kThreads) {
+            const int kk = i >> 5, c = i & 31;
+            const int64_t key = key0 + kk;
+            cp_async4(&sb[kk][c * 4], idx + (size_t) min(key, n - 1) * cs + c * 4, key < n ? 4 : 0);
+        }
+    }
+    if (threadIdx.x < kDecScoreKeys) {
+        const int64_t key = key0 + threadIdx.x;
+        cp_async4(&sks[threadIdx.x], idx + (size_t) min(key, n - 1) * cs + kIdxDim, key < n ? 4 : 0);
+    }
+}
+
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
                                         int64_t ld) {
     const int r0 = blockIdx.y * kDecScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
     const int last = lane < kDecScoreRows && r0 + lane < rows ? pos[r0 + lane] : -1;
     const int64_t s_n = (int64_t) __reduce_max_sync(0xffffffffu, last) + 1;
-    if (s_n <= top_k || key0 >= s_n) return;
-    __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kScoreLd];
-    __shared__ __align__(16) uint8_t sb[kDecScoreKeys][kScoreLd];
-    __shared__ float sks[kDecScoreKeys];
-    for (int i = threadIdx.x; i < kDecScoreRows * kIdxHeads * (kIdxDim / 4); i += kDecScoreWarps * 32) {
-        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
-        uint32_t w = 0;
-        if (r0 + ar / kIdxHeads < rows) {
-            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
-            w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
-                (uint32_t) to_e4m3(v.w) << 24;
-        }
-        *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
-    }
-    if ((((uintptr_t) idx | (uintptr_t) cs) & 15u) == 0u) {
-#pragma unroll
-        for (int j = 0; j < kDecScoreKeys / (kDecScoreWarps * 4); ++j) {
-            const int kk = j * kDecScoreWarps * 4 + (threadIdx.x >> 3), c = (lane & 7) * 16;
-            const int64_t key = key0 + kk;
-            const uint4 u = key < s_n ? *reinterpret_cast<const uint4*>(idx + (size_t) key * cs + c) : make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(&sb[kk][c]) = u;
-        }
-        if (threadIdx.x < kDecScoreKeys) {
-            const int64_t key = key0 + threadIdx.x;
-            sks[threadIdx.x] = key < s_n ? *reinterpret_cast<const float*>(idx + (size_t) key * cs + kIdxDim) : 0.f;
-        }
-    } else {
-        uint32_t kw[kKeyTileLoads<kDecScoreKeys, kDecScoreWarps * 32>];
-        key_tile_load<kDecScoreKeys, kDecScoreWarps * 32>(kw, idx, cs, key0, s_n);
-        key_tile_store<kDecScoreKeys, kDecScoreWarps * 32>(kw, sb, sks);
-    }
-    __syncthreads();
-    const int g = lane >> 2, t = lane & 3;
-    const int wbase = warp * kDecWarpKeys;
-    float acc[kDecWarpKeys / 8][4] = {};
+    if (s_n <= top_k || (int64_t) blockIdx.x * kDecScoreKeys >= s_n) return;
+    __shared__ __align__(16) uint8_t sb[2][kDecScoreKeys][kScoreLd];
+    __shared__ float sks[2][kDecScoreKeys];
+    dec_tile_issue(sb[0], sks[0], idx, cs, (int64_t) blockIdx.x * kDecScoreKeys, s_n);
+    cp_async_commit();
+    const int g = lane >> 2, t = lane & 3, h = g & 3;
+    const int r_lo = r0 + (g >> 2), r_hi = r_lo + 2;
+    auto load_e4m3_4 = [&](int r, int col) -> uint32_t {
+        if (r >= rows) return 0u;
+        const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r * kIdxHeads + h) * kIdxDim + col);
+        return (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
+               (uint32_t) to_e4m3(v.w) << 24;
+    };
+    uint32_t a[kIdxDim / 32][4];
 #pragma unroll
     for (int ks = 0; ks < kIdxDim / 32; ++ks) {
-        uint32_t a[4];
-        a[0] = *reinterpret_cast<const uint32_t*>(&sa[g][ks * 32 + 4 * t]);
-        a[1] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][ks * 32 + 4 * t]);
-        a[2] = *reinterpret_cast<const uint32_t*>(&sa[g][ks * 32 + 16 + 4 * t]);
-        a[3] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][ks * 32 + 16 + 4 * t]);
-#pragma unroll
-        for (int j = 0; j < kDecWarpKeys / 8; ++j) {
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 4 * t]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 16 + 4 * t]);
-            mma_e4m3(acc[j], a, b0, b1);
-        }
+        a[ks][0] = load_e4m3_4(r_lo, ks * 32 + 4 * t);
+        a[ks][1] = load_e4m3_4(r_hi, ks * 32 + 4 * t);
+        a[ks][2] = load_e4m3_4(r_lo, ks * 32 + 16 + 4 * t);
+        a[ks][3] = load_e4m3_4(r_hi, ks * 32 + 16 + 4 * t);
     }
-    const int h = g & 3;
+    const int r_half[2] = {r_lo, r_hi};
+    bool live_half[2];
+    float w_half[2];
+    int64_t n_half[2];
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-        const int r = r0 + (g >> 2) + 2 * half;
-        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
-        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
-        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+        const int r = r_half[half];
+        live_half[half] = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
+        w_half[half] = live_half[half] ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        n_half[half] = live_half[half] ? (int64_t) pos[r] + 1 : 0;
+    }
+    const int wbase = warp * kDecWarpKeys;
+    const int64_t step = gridDim.x;
+    int buf = 0;
+    for (int64_t tile = blockIdx.x; tile * kDecScoreKeys < s_n; tile += step, buf ^= 1) {
+        const int64_t key0 = tile * kDecScoreKeys;
+        cp_async_wait_all();
+        __syncthreads();
+        if ((tile + step) * kDecScoreKeys < s_n) {
+            dec_tile_issue(sb[buf ^ 1], sks[buf ^ 1], idx, cs, key0 + step * kDecScoreKeys, s_n);
+            cp_async_commit();
+        }
+        float acc[kDecWarpKeys / 8][4] = {};
 #pragma unroll
-        for (int j = 0; j < kDecWarpKeys / 8; ++j)
+        for (int ks = 0; ks < kIdxDim / 32; ++ks) {
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                const int kk = wbase + j * 8 + 2 * t + e;
-                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            for (int j = 0; j < kDecWarpKeys / 8; ++j) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[buf][wbase + j * 8 + g][ks * 32 + 4 * t]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[buf][wbase + j * 8 + g][ks * 32 + 16 + 4 * t]);
+                mma_e4m3(acc[j], a[ks], b0, b1);
             }
+        }
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = r_half[half];
+            const float w = w_half[half];
+            const int64_t n = n_half[half];
+#pragma unroll
+            for (int j = 0; j < kDecWarpKeys / 8; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
+                    v += __shfl_xor_sync(0xffffffffu, v, 4);
+                    v += __shfl_xor_sync(0xffffffffu, v, 8);
+                    const int kk = wbase + j * 8 + 2 * t + e;
+                    if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[buf][kk];
+                }
+        }
     }
 }
 
@@ -826,8 +855,11 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
     if (rows <= 8) {
-        const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
-                        (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
+        const int64_t tiles = (max_keys + kDecScoreKeys - 1) / kDecScoreKeys;
+        const int64_t groups = (rows + kDecScoreRows - 1) / kDecScoreRows;
+        const int64_t workers = std::max<int64_t>((tiles + kDecTilesPerBlock - 1) / kDecTilesPerBlock,
+                                                  (4 * score_sm_count() + groups - 1) / groups);
+        const dim3 grid((unsigned) std::min(tiles, workers), (unsigned) groups);
         bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
                        scores, ld);
     } else {
