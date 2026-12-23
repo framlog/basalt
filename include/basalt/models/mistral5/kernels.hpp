@@ -45,7 +45,8 @@ struct StreamRead {
     float* out = nullptr;
     void* out_q = nullptr;
     void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
-    uint16_t* out_bf16 = nullptr;   ///< with out_mx on the last read, also round the same float to BF16 for GDP
+    uint16_t* out_bf16 = nullptr;   ///< with out_mx or out_bf16_lo, also round the same float to BF16
+    uint16_t* out_bf16_lo = nullptr; ///< with out_bf16 (no out_mx), also emit BF16 residual lo = bf16(y - hi)
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -210,6 +211,9 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 /// Advance the convolution state and use history_floats(rows) scratch floats. At least conv - 1 rows.
 void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
                      float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
+/// gdp_conv_prompt fused with gdp_gram (exact bits for both proj/state and ab records). Falls back to the two calls when conv != 4.
+void gdp_conv_prompt_gram(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
+                          float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and

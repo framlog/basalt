@@ -57,6 +57,19 @@ inline bool test_conv_prompt() {
         gdp_gram(split, p, records, a, r, s, nullptr);
         ok &= host(records, ab.size()) == host(at, ab.size());
         cudaFree(split), cudaFree(past), cudaFree(records);
+        {
+            float *fp = dev(x), *fs = dev(h), *fr = dev(ab);
+            auto fused = [&] { gdp_conv_prompt_gram(fp, p, w, fs, r, s, hist, fr, a, al, dt, nullptr); };
+            fused();
+            const auto fy = host(fp, x.size()), ft = host(fs, h.size()), fab = host(fr, ab.size());
+            ok &= std::memcmp(fy.data(), y.data(), y.size() * sizeof(float)) == 0 && ft == tail &&
+                  std::memcmp(fab.data(), host(at, ab.size()).data(), ab.size() * sizeof(float)) == 0;
+            if (taps == 4) {
+                const double fus = time_us(fused);
+                std::printf("bench gdp_conv_prompt_gram %d rows x %d: %.2f us\n", r, c, fus);
+            }
+            cudaFree(fp), cudaFree(fs), cudaFree(fr);
+        }
         if (taps == 4) {
             std::vector<double> expected(cv.size());
             for (int i = 0; i < r; ++i) {

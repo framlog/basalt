@@ -134,6 +134,30 @@ inline void test_residual(void (*expect)(bool, const char*)) {
                        "stream_step: both GDP formats match separate conversions of the normed row");
             }
         }
+        // Direct split-BF16 (hi, lo) read for the prompt router must match f32_to_bf16_bulk + bf16_lo bit for bit.
+        {
+            uint16_t* bf_lo_ref = zeros<uint16_t>((size_t) RB * WB);
+            uint16_t* bf_pair = zeros<uint16_t>((size_t) RB * WB * 2);
+            for (int rows : {17, RB}) {
+                const size_t cells = (size_t) rows * WB;
+                basalt::kernels::f32_to_bf16_bulk(ra[0].out, bf, cells, nullptr);
+                cudaMemcpy(bf_lo_ref, bf, cells * sizeof(uint16_t), cudaMemcpyDeviceToDevice);
+                bf16_lo(ra[0].out, bf_lo_ref, (int64_t) cells, nullptr);
+                StreamRead pr[2] = {rb[0], rb[1]};
+                pr[0].out = nullptr;
+                pr[0].out_q = nullptr;
+                pr[0].out_bf16 = bf_pair;
+                pr[0].out_bf16_lo = bf_pair + cells;
+                cudaMemcpy(sc, sb.data(), cells * kStreams * sizeof(float), cudaMemcpyHostToDevice);
+                stream_step(sc, dub, du2, d_wl, d_rl, mf, pr, 2, eps, rows, WB, nullptr);
+                expect(host(bf, cells) == host(bf_pair, cells) &&
+                           host(bf_lo_ref, cells) == host(bf_pair + cells, cells) &&
+                           host(oa2, cells) == host(ob2, cells),
+                       "stream_step: split-BF16 (hi, lo) read matches f32_to_bf16_bulk + bf16_lo");
+            }
+            cudaFree(bf_lo_ref);
+            cudaFree(bf_pair);
+        }
         cudaFree(bf);
         for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,
                         (void*) ob2, (void*) qa, (void*) qb2})
