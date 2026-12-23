@@ -40,6 +40,30 @@ bool Session::experts_all_resident() const {
            (int64_t) e_.host_res.size() == experts && experts_home(e_.host_res, 0, experts);
 }
 
+double Session::off_card_expert_share() const {
+    if (e_.g.dense() || experts_all_resident()) return 0.0;
+    const int64_t n_layers = e_.g.n_layers, ne = e_.g.n_expert;
+    const int64_t total = n_layers * ne;
+    if (total <= 0) return 0.0;
+    const bool have_res = (int64_t) e_.host_res.size() == total;
+    int64_t on_card = 0;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        for (int64_t e = 0; e < ne; ++e) {
+            bool on = have_res && e_.host_res[(size_t) (l * ne + e)] >= 0;
+            if (!on) {
+                for (const auto& st : e_.stages) {
+                    if (st->cache.slot_of(l, e) >= 0) {
+                        on = true;
+                        break;
+                    }
+                }
+            }
+            if (on) ++on_card;
+        }
+    }
+    return std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
+}
+
 Session::Session(Engine& e, int b) : e_(e), b_(b) {
     draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
         return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
@@ -405,6 +429,9 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         if (!rt.commit_settle(err)) return {Status::Error, err};
         return {};
     }
+    const bool resident = experts_all_resident();
+    const float bscale = resident ? 1.0f : kPartialResidencyBatchScale;
+    for (int i = 0; i < count; ++i) ss[i]->batch_scale_ = bscale;
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
         // Order the selected drafting slots canonically by slot id so the batch draft CUDA graph key depends
         // only on the active slot set, not their fluctuating acceptance-rate sort order.
@@ -501,10 +528,6 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         }
         return {};
     }
-    // Only MTP uses the residency adjustment. Block drafters keep their own window rule.
-    const bool resident = experts_all_resident();
-    const float bscale = resident ? 1.0f : kPartialResidencyBatchScale;
-    for (int i = 0; i < count; ++i) ss[i]->batch_scale_ = bscale;
     const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
@@ -618,9 +641,11 @@ int Session::own_window(const float* chance, int n) const {
     // DMTP has already paid for both T1 and the parallel block. Keep more of that block when the extra verification
     // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
-    constexpr float kBlockKeep = 0.7f;
+    float block_keep = 0.7f;
+    if (e_.df_on && !experts_all_resident())
+        block_keep = 0.7f + 0.75f * (float) std::min(off_card_expert_share(), 0.6);
     const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
-    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th;
+    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? block_keep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }

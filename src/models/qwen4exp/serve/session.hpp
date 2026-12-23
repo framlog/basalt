@@ -45,6 +45,7 @@ public:
     int round_rows(int slots) const override;
     int window_rows_class(int rows) const override;
     bool timed_windows() const override { return false; }
+    double off_card_expert_share() const override;
     bool measured_rounds() const override { return false; }   // one group a round (batch_groups): no split from measured times
     bool full_draft_windows(int) const override { return true; }
     std::pair<int, int> routed_experts() const override;

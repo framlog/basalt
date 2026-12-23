@@ -368,6 +368,7 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
+    rank_ahead();
     if (!flushed) return {Status::Error, ce};
     // The commit has advanced the bound slot's history. Only the anchor is certain
     // before the draft completes; verify checks the keys and appends the chosen tail.
