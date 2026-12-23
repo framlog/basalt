@@ -467,6 +467,8 @@ private:
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
+    std::map<int, core::CapturedGraph> mtp_hist_graphs_;
+    std::set<int> mtp_hist_direct_;
     float* logits_ = nullptr;                // [w_.R][V]
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [w_.R][E] the last window's rows' final normed states

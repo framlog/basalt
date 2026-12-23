@@ -79,6 +79,8 @@ struct TierExperts::Impl {
     uint8_t* acts = nullptr;             // [rows_cap][kNativeActBytes]
     std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
+    std::vector<uint32_t> uniq_seen;     // [n_expert] direct-mapped marks for the distinct choices
+    uint32_t uniq_epoch = 0;
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
@@ -318,13 +320,19 @@ struct TierExperts::Impl {
             learn_layers, layers_per_event, refill, wait_merge,
             [&](int l) {
                 ids = h_log + (size_t) l * stride;
+                if (++uniq_epoch == 0) {
+                    std::fill(uniq_seen.begin(), uniq_seen.end(), 0);
+                    uniq_epoch = 1;
+                }
+                const uint32_t cur_ep = uniq_epoch;
                 nu = 0;
                 for (int i = 0; i < n; ++i) {
                     const int32_t e = ids[i];
-                    if (e < 0) continue;
-                    bool seen = false;
-                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
-                    if (!seen) uniq[(size_t) nu++] = e;
+                    if (e < 0 || e >= n_expert) continue;
+                    uint32_t& mark = uniq_seen[(size_t) e];
+                    if (mark == cur_ep) continue;
+                    mark = cur_ep;
+                    uniq[(size_t) nu++] = e;
                 }
                 return nu > 0;
             },
@@ -381,6 +389,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.before.assign((size_t) p.pairs, 0);
     p.kind.assign((size_t) p.pairs, 0);
     p.uniq.assign((size_t) p.pairs, 0);
+    p.uniq_seen.assign((size_t) g.n_expert, 0);
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.residency.reset(tab_n);
     p.on_peer.assign(tab_n, 0);

@@ -265,54 +265,33 @@ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
 }
 
+template <class A>
+void lay_batch_all(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp, A&& a,
+                   bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true) {
+    lay_work(b.solo, g, verify_rows, context, a, true);
+    if (mtp) lay_drafts(b.draft, g, context, a, need_draft_screen, need_draft_logits);
+    if (need_lp) b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
+    if (rows > 0) {
+        lay_work(b.w, g, rows, context, a, true);
+        b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
+        if (mtp) lay_batch_drafts(b, g, rows, a);
+        lay_row_kv(b, g, a);
+    }
+}
+
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp, bool need_draft_screen,
                      bool need_draft_logits) {
-    uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
-    const auto count = [&](size_t bytes) -> void* {
-        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
-        return mark;
-    };
-    Work w;
-    lay_work(w, g, verify_rows, context, count, true);   // a session window's
-    Drafts d;
-    lay_drafts(d, g, context, count, need_draft_screen, need_draft_logits);
-    if (need_lp) count(lp_floats(g, verify_rows) * 4);
-    if (rows > 0) {
-        lay_work(w, g, rows, context, count, true);
-        count((size_t) rows * g.n_vocab * 4);
-        BatchScratch b;
-        lay_batch_drafts(b, g, rows, count);
-        lay_row_kv(b, g, count);
-    }
-    return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
+    Bump cnt;
+    BatchScratch b;
+    lay_batch_all(b, g, rows, verify_rows, context, true, cnt, need_lp, need_draft_screen, need_draft_logits);
+    return core::cuda_malloc_bytes(cnt.at) + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);
 }
 
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp) {
-    uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
-    const auto count = [&](size_t bytes) -> void* {
-        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
-        return mark;
-    };
-    Work w;
-    lay_work(w, g, verify_rows, context, count, true);
-    if (mtp) {
-        Drafts d;
-        lay_drafts(d, g, context, count);
-    }
-    count(lp_floats(g, verify_rows) * 4);
-    if (rows > 0) {
-        lay_work(w, g, rows, context, count, true);
-        count((size_t) rows * g.n_vocab * 4);
-        if (mtp) {
-            BatchScratch b;
-            lay_batch_drafts(b, g, rows, count);
-        }
-        BatchScratch b;
-        lay_row_kv(b, g, count);
-    }
-    return sum;
+    Bump cnt;
+    BatchScratch b;
+    lay_batch_all(b, g, rows, verify_rows, context, mtp, cnt);
+    return core::cuda_malloc_bytes(cnt.at);
 }
 
 BatchScratch::~BatchScratch() {
@@ -330,16 +309,13 @@ BatchScratch::~BatchScratch() {
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
                 bool need_lp, bool need_draft_screen, bool need_draft_logits) {
     b.shared.set_slots(slots);
+    Bump cnt;
+    lay_batch_all(b, g, rows, verify_rows, context, mtp, cnt, need_lp, need_draft_screen, need_draft_logits);
     bool ok = true;
-    const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
-    lay_work(b.solo, g, verify_rows, context, a, true);
-    if (mtp) lay_drafts(b.draft, g, context, a, need_draft_screen, need_draft_logits);
-    if (need_lp) b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
-    if (ok && rows > 0) {
-        lay_work(b.w, g, rows, context, a, true);
-        b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
-        if (mtp) lay_batch_drafts(b, g, rows, a);
-        lay_row_kv(b, g, a);
+    void* slab = core::device_take(b.bufs, cnt.at, ok);
+    if (ok && slab) {
+        Bump place{static_cast<uint8_t*>(slab), 0};
+        lay_batch_all(b, g, rows, verify_rows, context, mtp, place, need_lp, need_draft_screen, need_draft_logits);
     }
     if (!ok) {
         cudaGetLastError();
@@ -413,6 +389,7 @@ Session::~Session() {
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
+    mtp_hist_graphs_.clear();
     ds_.graphs.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);

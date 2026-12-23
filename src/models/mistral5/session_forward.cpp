@@ -17,6 +17,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <utility>
 
@@ -59,6 +60,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
+            window_cold_ = true;
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
@@ -67,6 +69,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+                window_cold_ = true;
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true, -1, vhead);
             } else {
@@ -75,13 +78,16 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 for (const auto& kv : graphs_)
                     if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
                 if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
+                const auto cap_t0 = std::chrono::steady_clock::now();
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true, -1, vhead);
                     using Priority = core::CapturedGraph::Priority;
-                    ok = gr.end(stream_, err, Priority::Captured) && gr.launch(stream_, err);
+                    ok = gr.end(stream_, err, Priority::Captured);
+                    capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
+                    if (ok) ok = gr.launch(stream_, err);
                 }
                 if (ok) {
                     graphs_.emplace(key, std::move(gr));
@@ -91,6 +97,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     (void) cudaStreamSynchronize(stream_);
                     evict_graphs();
                     nocapture_.insert(key);
+                    window_cold_ = true;
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true, -1, vhead);
                     ok = true;

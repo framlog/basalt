@@ -14,6 +14,7 @@
 #include "models/mistral5/residency.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <utility>
 #include <stdexcept>
@@ -26,6 +27,47 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     const MtpWeights& mt = *m_.mtp();
     const int E = g_.n_embd;
     const bool chunk = &w != &w_;
+    if (!chunk && rows >= 1 && rows <= kMaxDrafts && h >= h_last_) {
+        const ptrdiff_t diff = h - h_last_;
+        const int first = (diff >= 0 && diff % E == 0) ? (int) (diff / E) : -1;
+        if (first >= 0 && first < 16) {
+            stage(w, next, rows, pos0);
+            auto emit_body = [&]() {
+                embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
+                mtp_concat(w.xr, h, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, stream_);   // proj: 2 E a row and more
+                mx8(w, mt.eh, w.proj, rows, w.xf);
+                bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, stream_);
+                sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, rows, w.io + w.R, true);
+            };
+            const int key = (rows << 4) | first;
+            auto it = mtp_hist_graphs_.find(key);
+            if (it != mtp_hist_graphs_.end()) {
+                if (!it->second.launch(stream_, err)) return false;
+            } else if (mtp_hist_direct_.insert(key).second) {
+                window_cold_ = true;
+                emit_body();
+            } else {
+                const auto cap_t0 = std::chrono::steady_clock::now();
+                core::CapturedGraph gr;
+                if (!gr.begin(stream_, err)) return false;
+                emit_body();
+                const bool ended = gr.end(stream_, err);
+                capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
+                if (ended) {
+                    if (!gr.launch(stream_, err)) return false;
+                    mtp_hist_graphs_.emplace(key, std::move(gr));
+                } else if (gr.status() == cudaErrorMemoryAllocation) {
+                    (void) cudaGetLastError();
+                    err.clear();
+                    window_cold_ = true;
+                    emit_body();
+                } else {
+                    return false;
+                }
+            }
+            return check(err);
+        }
+    }
     for (int r0 = 0; r0 < rows; r0 += w.R) {
         const int n = std::min(w.R, rows - r0);
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
@@ -224,16 +266,20 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
         } else if (ds_.direct.insert(key).second) {
+            window_cold_ = true;
             draft_chain(n, keys);
         } else {
             bool stale_bucket = false;
             for (const auto& kv : ds_.graphs)
                 if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
             if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
+            const auto cap_t0 = std::chrono::steady_clock::now();
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             draft_chain(n, keys);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+            const bool ended = gr.end(stream_, err);
+            capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
+            if (!ended || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             ds_.graphs.emplace(key, std::move(gr));
         }
     } catch (const std::exception& e) {
