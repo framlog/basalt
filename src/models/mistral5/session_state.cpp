@@ -107,7 +107,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return !st.needs_restore() || prompt_->restore_tier(stream_, err);
+    const bool should_restore = st.needs_restore() && !(st.attempt == 2 && !st.shrunk);
+    return !should_restore || prompt_->restore_tier(stream_, err);
 }
 
 model::Result Session::ensured(int64_t positions) {
@@ -323,7 +324,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     std::string err;
     if (save) {
         if (stale_ || backed_ == 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
-        if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+        if ((win_rows_ > 0 && !prompt_end(err)) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }

@@ -265,12 +265,13 @@ struct TierExperts::Impl {
     }
 
     // The copies the window before carried land and the tables take them.
-    bool ready(cudaStream_t stream, std::string& err, bool window = false) {
+    bool ready(cudaStream_t stream, std::string& err, bool window = false, bool settle_bulk = true) {
         if (tier->reads_open() && !tier->await_reads(err)) {
             fail(err);
             return false;
         }
-        tier->settle();
+        if (window || !settle_bulk) tier->poll_settle();
+        else tier->settle();
         return place(stream, err, window);
     }
 
@@ -298,8 +299,9 @@ struct TierExperts::Impl {
     // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's
     // merges, issue_copies). With file-backed refills (`reads_open`), each layer fences on its merge group before
     // lookup() can overwrite a victim RAM slot in place, and the final async read finishes before returning so
-    // promotions never copy from an unfinished or failed read.
-    bool learn(std::string& err, bool wait_merge) {
+    // promotions never copy from an unfinished or failed read. Placement learns from every routed row; only recency
+    // stamps are restricted to rows a session kept.
+    bool learn(std::string& err, bool wait_merge = true) {
         if (log_rows <= 0) return true;
         // Consecutive prompt windows need not sync between launches. Wait only for the preceding read-back.
         if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
@@ -578,7 +580,7 @@ void TierExperts::settle_rows(int row0, int kept) {
     for (int r = row0; r < row0 + kept && r < p.log_rows; ++r) p.row_kept[(size_t) r] = 1;
 }
 
-bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
+bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool settle_bulk) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
@@ -587,11 +589,11 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
             p.fail(err);
             return false;
         }
-        return p.ready(stream, err);
+        return p.ready(stream, err, /*window=*/false, settle_bulk);
     }
     if (p.copies.active()) p.tables = false;
     if (!p.copies.release(stream, err)) return false;
-    if (!p.ready(stream, err)) return false;
+    if (!p.ready(stream, err, /*window=*/false, settle_bulk)) return false;
     if (!p.learn(err, /*wait_merge=*/false)) {
         p.fail(err);
         return false;
@@ -602,6 +604,19 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
 void TierExperts::set_parked(bool parked) {
     if (!impl_->off) return;
     impl_->nap.set_parked(parked);
+}
+
+bool TierExperts::flush_learn(cudaStream_t stream, std::string& err) {
+    Impl& p = *impl_;
+    if (!p.off) return true;
+    if (failed(err)) return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "the session stream failed";
+        return false;
+    }
+    if (p.copies.active()) p.tables = false;
+    if (!p.copies.release(stream, err)) return false;
+    return p.learn(err, /*wait_merge=*/false);
 }
 
 bool TierExperts::failed(std::string& err) const {

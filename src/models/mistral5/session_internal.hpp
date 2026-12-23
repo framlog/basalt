@@ -77,6 +77,8 @@ struct Work {
 struct PromptBuffers;
 /// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
+/// Exact 256-byte-aligned scratch size for a prompt chunk carved from a mapped loan; reports whether inputs alias Work buffers.
+uint64_t prompt_scratch_work_bytes(const Geometry& g, int R, int64_t context, bool& aliases_inputs);
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.

@@ -18,6 +18,8 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 void Session::end_prompt() {
+    std::string err;
+    if (!prompt_end(err)) basalt::log::warn("basalt mistral5", "end_prompt: %s", err.c_str());
     if (!m_.tp2() && m_.slots() == 1) m_.experts()->new_request();
 }
 

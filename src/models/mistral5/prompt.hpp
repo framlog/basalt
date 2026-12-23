@@ -64,6 +64,8 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static constexpr int kMicroMaxRows = 1536;
+    static constexpr int kMicroRingSlots = 16;   // double-buffered: 2 * 16 = 32 slots (~102 MiB)
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -104,8 +106,9 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
-    /// A nested loan restores only the arena mapped when that specific operation began.
-    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
+    /// A nested loan (`boundary >= 0`) restores only the arena mapped when that specific operation began.
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, uint64_t untouched_prefix = 0,
+                      bool async_restore = false);
     bool began() const { return began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
@@ -168,7 +171,9 @@ private:
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
-    int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+    uint64_t untouched_ = 0;            // leading bytes of the mapped scratch loan left unmodified
+    int fit_ = 0;                       // adaptive chunk cap; 0 before the first probe
+    int fit_reprobe_in_ = 0;            // successful reads before the next upward probe
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;
@@ -223,6 +228,14 @@ private:
     std::chrono::steady_clock::time_point last_peer_ping_{};
     bool ping_direct_peers(std::string& err);
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    // Incremental GPU W4A8 micro-ring mode (up to kMicroMaxRows rows, small double-buffered staging without full-layer lending).
+    bool micro_ = false;
+    int32_t* micro_bounds_d_ = nullptr;
+    int32_t* micro_blk_d_ = nullptr;
+    struct MicroHost;
+    std::unique_ptr<MicroHost> mh_;
+    bool open_micro_host(std::string& err);
+    void micro_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 };
 
 }  // namespace basalt::models::mistral5
