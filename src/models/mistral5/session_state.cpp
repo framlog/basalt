@@ -23,7 +23,7 @@
 namespace basalt::models::mistral5 {
 
 namespace {
-constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+constexpr int cell_format(KvFmt kv) { return kv == KvFmt::Fp8 ? 0x4d36 : 0x4d35; }   // a conversation image of this model's cells: the range's bytes as they lie
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
@@ -383,7 +383,7 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
     core::ConversationKv k;
-    k.format = kCellFormat;
+    k.format = cell_format(m_.kv_fmt());
     k.page_size = 1;
     k.cells = positions;
     k.head_dim = cs_;
@@ -398,7 +398,7 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
-    if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
+    if (kv.size() != 1 || kv[0].format != cell_format(m_.kv_fmt()) || kv[0].cells != positions || kv[0].head_dim != cs_ ||
         kv[0].k.size() < (size_t) positions * (size_t) cs_)
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
